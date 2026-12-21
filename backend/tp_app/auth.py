@@ -480,7 +480,7 @@ def sync_foynet_directory(db: Database, settings: Settings, *, force: bool = Fal
 
     now = utcnow_iso()
     with db.transaction(write=True) as cur:
-        existing_rows = cur.fetchall("SELECT id, email, display_name, role, suspended FROM users WHERE id LIKE 'foynet:%'")
+        existing_rows = cur.fetchall("SELECT id, email, display_name, role, suspended FROM users WHERE id LIKE %s", ("foynet:%",))
         existing_map = {r["id"]: r for r in existing_rows}
 
         for uid, info in active.items():
