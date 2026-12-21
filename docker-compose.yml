@@ -22,7 +22,10 @@ services:
       retries: 5
 
   api:
-    image: ${TP_API_IMAGE:-ghcr.io/lineaalba2/transcription-portal:main}
+    image: ${TP_API_IMAGE:-tp-api:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
     restart: unless-stopped
     depends_on:
       postgres:
@@ -32,7 +35,7 @@ services:
     environment:
       TP_ENV: production
       TP_STORAGE_DIR: /storage
-      TP_USE_X_ACCEL_REDIRECT: "1"
+      TP_USE_X_ACCEL_REDIRECT: "${TP_USE_X_ACCEL_REDIRECT:-0}"
       TP_X_ACCEL_PREFIX: /internal-audio
     ports:
       - "127.0.0.1:8040:8040"
@@ -47,7 +50,10 @@ services:
       - tp_egress
 
   worker:
-    image: ${TP_WORKER_IMAGE:-ghcr.io/lineaalba2/transcription-portal-worker:main}
+    image: ${TP_WORKER_IMAGE:-tp-worker:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
     restart: unless-stopped
     depends_on:
       - api

@@ -1,0 +1,24 @@
+# Traefik dynamic-route för https://transkribering.foynet.se på `rigg` (185.40.185.200).
+# Lägg in router- och service-blocken i /home/rigg/gigatron/traefik_dynamic.yml EFTER att:
+#   1. DNS A-record transkribering.foynet.se -> 185.40.185.200 är aktivt
+#   2. Entra ID-uppgifterna är ifyllda i /home/rigg/transcription-portal/.env och containrarna kör.
+
+http:
+  routers:
+    transkribering:
+      rule: Host(`transkribering.foynet.se`)
+      entryPoints:
+        - websecure
+      service: transkribering-svc
+      tls:
+        certResolver: le
+      priority: 150
+
+  services:
+    transkribering-svc:
+      loadBalancer:
+        servers:
+          - url: "http://tp-api:8040"
+        responseForwarding:
+          # Krävs för obuffrad realtids-SSE
+          flushInterval: -1ms

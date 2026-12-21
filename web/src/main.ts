@@ -2110,19 +2110,34 @@ function openEditRecordingModal(): void {
   dlg.showModal();
 }
 
+const ROLE_LABELS: Record<string, string> = {
+  owner: 'Ägare',
+  editor: 'Redigerare',
+  viewer: 'Läsare',
+};
+
 function openAccessModal(): void {
   const dlg = document.getElementById('atkomst-modal') as HTMLDialogElement | null;
   if (!dlg || !activeCaseDetail) return;
   const isOwner = activeCaseDetail.my_role === 'owner';
-  const dirOptions = activeCaseDetail.directory
-    .map((u) => `<option value="${esc(u.email)}">${esc(u.display_name)}</option>`)
-    .join('');
+  const memberIds = new Set(activeCaseDetail.members.map((m) => m.id));
+  const denyIds = new Set(activeCaseDetail.denies.map((d) => d.id));
+
+  const addableUsers = activeCaseDetail.directory.filter((u) => !memberIds.has(u.id) && !denyIds.has(u.id));
+  const deniableUsers = activeCaseDetail.directory.filter((u) => u.id !== auth.user?.id && !denyIds.has(u.id));
+
+  const addOptions =
+    '<option value="" selected disabled>Välj kollega…</option>' +
+    addableUsers.map((u) => `<option value="${esc(u.email)}">${esc(u.display_name)}</option>`).join('');
+  const denyOptions =
+    '<option value="" selected disabled>Välj kollega att spärra…</option>' +
+    deniableUsers.map((u) => `<option value="${esc(u.email)}">${esc(u.display_name)}</option>`).join('');
 
   const membersHtml = activeCaseDetail.members
     .map(
       (m) => `
       <div class="kv-row">
-        <div><strong>${esc(m.display_name)}</strong> <span style="color:var(--muted)">· ${esc(m.role)}</span></div>
+        <div><strong>${esc(m.display_name)}</strong> <span style="color:var(--muted)">· ${esc(ROLE_LABELS[m.role] || m.role)}</span></div>
         ${isOwner && m.id !== auth.user?.id ? `<button type="button" class="btn-ghost" data-rm-member="${esc(m.id)}" style="color:var(--danger)">Ta bort</button>` : ''}
       </div>`,
     )
@@ -2140,30 +2155,38 @@ function openAccessModal(): void {
 
   dlg.innerHTML = `
     <div class="modal-head">
-      <div><h3>Åtkomst & jäv</h3><p class="modal-sub">${esc(activeCaseDetail.case.title)}</p></div>
+      <div><h3>Åtkomst & jäv</h3></div>
       <button type="button" class="modal-close" id="at-x" aria-label="Stäng">✕</button>
     </div>
 
-    <div class="section-heading">Behöriga</div>
-    <div style="margin-bottom:12px">${membersHtml}</div>
+    <div style="margin-bottom:14px">${membersHtml}</div>
     ${
-      isOwner
-        ? `<div style="display:flex;gap:6px;margin-bottom:20px">
-             <select id="am-email" style="flex:1;border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:13px">${dirOptions}</select>
+      isOwner && addableUsers.length
+        ? `<div style="display:flex;gap:6px;margin-bottom:22px">
+             <select id="am-email" style="flex:1;border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:13px">${addOptions}</select>
              <select id="am-role" style="border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:13px">
                <option value="editor">Redigerare</option>
                <option value="viewer">Läsare</option>
                <option value="owner">Ägare</option>
              </select>
-             <button type="button" class="btn-primary" id="am-add" style="padding:6px 12px;font-size:13px">Lägg till</button>
-           </div>
-           <div class="section-heading" style="color:var(--danger)">Jävsspärrade</div>
-           <div style="margin-bottom:10px">${deniesHtml || '<span style="font-size:13px;color:var(--muted)">Inga spärrar.</span>'}</div>
-           <div style="display:flex;gap:6px">
-             <select id="ad-email" style="flex:1;border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:13px">${dirOptions}</select>
-             <input id="ad-reason" type="text" placeholder="Skäl" style="width:130px;border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:13px" />
-             <button type="button" class="btn-danger-outline" id="ad-add" style="padding:6px 11px;font-size:13px">Spärra</button>
+             <button type="button" class="btn-primary" id="am-add" style="padding:6px 12px;font-size:13px" disabled>Lägg till</button>
            </div>`
+        : ''
+    }
+
+    ${
+      isOwner
+        ? `<div class="section-heading" style="color:var(--danger)">Jävsspärrade</div>
+           ${deniesHtml ? `<div style="margin-bottom:10px">${deniesHtml}</div>` : ''}
+           ${
+             deniableUsers.length
+               ? `<div style="display:flex;gap:6px">
+                    <select id="ad-email" style="flex:1;border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:13px">${denyOptions}</select>
+                    <input id="ad-reason" type="text" placeholder="Skäl (valfritt)" style="width:130px;border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:13px" />
+                    <button type="button" class="btn-danger-outline" id="ad-add" style="padding:6px 11px;font-size:13px" disabled>Spärra</button>
+                  </div>`
+               : ''
+           }`
         : ''
     }
 
@@ -2178,14 +2201,28 @@ function openAccessModal(): void {
     openAccessModal();
   };
 
+  const amSel = document.getElementById('am-email') as HTMLSelectElement | null;
+  const amBtn = document.getElementById('am-add') as HTMLButtonElement | null;
+  amSel?.addEventListener('change', () => {
+    if (amBtn) amBtn.disabled = !amSel.value;
+  });
+
+  const adSel = document.getElementById('ad-email') as HTMLSelectElement | null;
+  const adBtn = document.getElementById('ad-add') as HTMLButtonElement | null;
+  adSel?.addEventListener('change', () => {
+    if (adBtn) adBtn.disabled = !adSel.value;
+  });
+
   document.getElementById('at-x')?.addEventListener('click', () => dlg.close());
   document.getElementById('atkomst-stang')?.addEventListener('click', () => dlg.close());
-  document.getElementById('am-add')?.addEventListener('click', async () => {
-    await api.addMember(activeCaseId!, (document.getElementById('am-email') as HTMLSelectElement).value, (document.getElementById('am-role') as HTMLSelectElement).value);
+  amBtn?.addEventListener('click', async () => {
+    if (!amSel?.value) return;
+    await api.addMember(activeCaseId!, amSel.value, (document.getElementById('am-role') as HTMLSelectElement).value);
     await reloadModal();
   });
-  document.getElementById('ad-add')?.addEventListener('click', async () => {
-    await api.addDeny(activeCaseId!, (document.getElementById('ad-email') as HTMLSelectElement).value, (document.getElementById('ad-reason') as HTMLInputElement).value.trim());
+  adBtn?.addEventListener('click', async () => {
+    if (!adSel?.value) return;
+    await api.addDeny(activeCaseId!, adSel.value, (document.getElementById('ad-reason') as HTMLInputElement).value.trim());
     await reloadModal();
   });
   dlg.querySelectorAll<HTMLButtonElement>('[data-rm-member]').forEach((b) => {

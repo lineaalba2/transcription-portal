@@ -31,9 +31,9 @@ _JWKS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _JWKS_TTL_S = 3600.0
 
 DEV_USERS = [
-    {"id": "dev-owner", "email": "anna.lind@demo.local", "display_name": "Anna Lind (Ägare)", "role": "staff"},
-    {"id": "dev-editor", "email": "karin.holm@demo.local", "display_name": "Karin Holm (Redigerare)", "role": "staff"},
-    {"id": "dev-blocked", "email": "erik.berg@demo.local", "display_name": "Erik Berg (Jävsspärrad)", "role": "staff"},
+    {"id": "dev-owner", "email": "anna.lind@demo.local", "display_name": "Anna Lind", "role": "staff"},
+    {"id": "dev-editor", "email": "karin.holm@demo.local", "display_name": "Karin Holm", "role": "staff"},
+    {"id": "dev-blocked", "email": "erik.berg@demo.local", "display_name": "Erik Berg", "role": "staff"},
 ]
 
 

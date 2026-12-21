@@ -1,0 +1,23 @@
+# Compose-override för Foyens server `rigg` (185.40.185.200) bakom befintlig Traefik.
+# Används med: docker compose -f docker-compose.yml -f deploy/docker-compose.rigg.yml up -d
+# - Ansluter `api` till befintligt Docker-nätverk `foynet-web` (så Traefik når http://tp-api:8040 utan öppen värdport)
+# - `postgres` och `worker` stannar 100 % isolerade på `tp_internal` (0 utgående internetegress)
+
+services:
+  api:
+    container_name: tp-api
+    ports: !reset []
+    networks:
+      - tp_internal
+      - tp_egress
+      - foynet-web
+
+  postgres:
+    container_name: tp-postgres
+
+  worker:
+    container_name: tp-worker
+
+networks:
+  foynet-web:
+    external: true
