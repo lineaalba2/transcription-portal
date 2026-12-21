@@ -23,7 +23,7 @@ RUN pip install --no-cache-dir .
 COPY backend/ ./backend/
 COPY --from=web-build /backend/tp_app/static ./backend/tp_app/static
 
-RUN chown -R tpuser:tpuser /app
+RUN chown -R tpuser:tpdata /app
 USER tpuser
 EXPOSE 8040
 CMD ["uvicorn", "tp_app.main:app", "--host", "0.0.0.0", "--port", "8040", "--proxy-headers"]

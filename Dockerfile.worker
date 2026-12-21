@@ -16,6 +16,6 @@ RUN pip install --no-cache-dir \
     "sherpa-onnx>=1.10.0"
 
 COPY worker/run_worker.py ./run_worker.py
-RUN chown -R tpworker:tpworker /worker
+RUN chown -R tpworker:tpdata /worker
 USER tpworker
 CMD ["python3", "/worker/run_worker.py"]
