@@ -1,0 +1,21 @@
+# Sandlådad ML-transkriberingsworker (körs på Docker --internal nätverk med 0 internetegress)
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 tpdata \
+    && useradd -m -u 10002 -g tpdata tpworker
+
+WORKDIR /worker
+RUN pip install --no-cache-dir \
+    "httpx>=0.28.0" \
+    "numpy>=1.26.0" \
+    "faster-whisper>=1.1.0" \
+    "sherpa-onnx>=1.10.0"
+
+COPY worker/run_worker.py ./run_worker.py
+RUN chown -R tpworker:tpworker /worker
+USER tpworker
+CMD ["python3", "/worker/run_worker.py"]

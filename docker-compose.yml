@@ -1,0 +1,81 @@
+# Produktionsstack för Foyen-servern (Gigatron / dedikerad svensk Linux-nod)
+# - `api` binder enbart 127.0.0.1:8040 (bakom host-nginx med TLS 1.3 / X25519MLKEM768)
+# - `postgres` och `worker` ligger på ett internt Docker-nätverk (`internal: true`, 0 utgående internetegress)
+# - `worker` saknar databaslösenord och AI-nycklar; kommunicerar enbart med `api` via TP_WORKER_TOKEN
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-transkriptportal}
+      POSTGRES_USER: ${POSTGRES_USER:-tp_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Krävs i .env}
+    volumes:
+      - ${TP_PGDATA_PATH:-/storage/transcription-portal/pgdata}:/var/lib/postgresql/data
+    networks:
+      - tp_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tp_app} -d ${POSTGRES_DB:-transkriptportal}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    image: ${TP_API_IMAGE:-ghcr.io/lineaalba2/transcription-portal:main}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      TP_ENV: production
+      TP_STORAGE_DIR: /storage
+      TP_USE_X_ACCEL_REDIRECT: "1"
+      TP_X_ACCEL_PREFIX: /internal-audio
+    ports:
+      - "127.0.0.1:8040:8040"
+    volumes:
+      - ${TP_STORAGE_HOST_PATH:-/storage/transcription-portal/files}:/storage
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - tp_internal
+      - tp_egress
+
+  worker:
+    image: ${TP_WORKER_IMAGE:-ghcr.io/lineaalba2/transcription-portal-worker:main}
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      TP_API_URL: http://api:8040
+      TP_WORKER_TOKEN: ${TP_WORKER_TOKEN:?Krävs i .env}
+      TP_STORAGE_DIR: /storage
+      TP_WHISPER_MODEL_DIR: /models/kb-whisper-large
+      TP_DIAR_MODEL_DIR: /models/diarisering
+      TP_WHISPER_DEVICE: ${TP_WHISPER_DEVICE:-cpu}
+      TP_CPU_THREADS: ${TP_CPU_THREADS:-8}
+    volumes:
+      - ${TP_STORAGE_HOST_PATH:-/storage/transcription-portal/files}:/storage
+      - ${TP_MODELS_HOST_PATH:-/storage/transcription-portal/models}:/models:ro
+    tmpfs:
+      - /tmp:size=2G,noexec,nosuid
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cpus: "${TP_WORKER_CPUS:-8.0}"
+    mem_limit: "${TP_WORKER_MEM:-8g}"
+    networks:
+      - tp_internal
+
+networks:
+  tp_internal:
+    internal: true
+  tp_egress:
+    driver: bridge

@@ -1,0 +1,215 @@
+import array
+import io
+import math
+import shutil
+import sys
+import uuid
+import wave
+import zipfile
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from tp_app.config import Settings
+from tp_app.main import create_app
+
+
+def _make_valid_wav_bytes(dur_s: float = 2.0) -> bytes:
+    sr = 16000
+    n = int(sr * dur_s)
+    samples = array.array("h", (int(8000 * math.sin(2 * math.pi * 440 * i / sr)) for i in range(n)))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(samples.tobytes())
+    return buf.getvalue()
+
+
+def _make_app(tmp_path: Path):
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    cfg = Settings(
+        env="development",
+        base_url="http://testserver",
+        database_url=f"sqlite:///{tmp_path / 'e2e.db'}",
+        storage_dir=storage,
+        session_secret="test-secret-012345678901234567890123456789",
+        worker_token="test-worker-012345678901234567890123456789",
+        dev_auth=True,
+        entra_tenant_id="",
+        entra_client_id="",
+        entra_client_secret="",
+        entra_allowed_group_id="",
+        use_x_accel_redirect=False,
+        x_accel_prefix="/internal-audio",
+        local_ai_base_url="",
+        local_ai_token="",
+        local_ai_model="",
+        max_upload_bytes=1024 * 1024 * 100,
+        cookie_secure=False,
+        seed_demo_on_startup=False,
+    )
+    return create_app(cfg)
+
+
+def test_chunked_upload_worker_pipeline_qc_search_and_exports(tmp_path: Path):
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        r = client.post("/api/auth/dev-login", json={"user_id": "dev-owner"})
+        assert r.status_code == 200
+        hdrs = {"X-CSRF-Token": r.json()["csrf_token"]}
+        whdrs = {"Authorization": "Bearer test-worker-012345678901234567890123456789"}
+
+        # 1. Skapa ärende med initial_prompt och språk
+        c_res = client.post(
+            "/api/cases",
+            headers=hdrs,
+            json={"title": "Mål T 111-26", "case_number": "T 111-26", "court": "Kalmar tingsrätt", "language": "sv", "initial_prompt": "ABT 06, fördelningsbrunn"},
+        )
+        assert c_res.status_code == 200
+        case_id = c_res.json()["case"]["id"]
+
+        # 2. Chunked uppladdning av giltig WAV-fil (2 delar) + status-endpoint för återupptagning
+        valid_audio = _make_valid_wav_bytes(3.0)
+        chunk_size = 65536
+        init = client.post(
+            f"/api/cases/{case_id}/uploads",
+            headers=hdrs,
+            json={"filename": "TRKLMR_T111-26_1.Anna-Test_Vittne_Inspelning-1_12345.wav", "total_size": len(valid_audio), "chunk_size": chunk_size},
+        )
+        assert init.status_code == 200
+        up_id = init.json()["upload_id"]
+        rec_id = init.json()["recording_id"]
+
+        for idx in range(init.json()["total_chunks"]):
+            chunk = valid_audio[idx * chunk_size : (idx + 1) * chunk_size]
+            pr = client.put(f"/api/uploads/{up_id}/chunks/{idx}", headers=hdrs, content=chunk)
+            assert pr.status_code == 200
+
+        st = client.get(f"/api/uploads/{up_id}")
+        assert st.status_code == 200
+        assert len(st.json()["received_chunks"]) == init.json()["total_chunks"]
+
+        comp = client.post(f"/api/uploads/{up_id}/complete", headers=hdrs)
+        assert comp.status_code == 200
+        sha64 = comp.json()["source_sha256"]
+        assert len(sha64) == 64
+
+        # 3. Sandlådad worker plockar jobb (inkl. initial_prompt & language) och slutför
+        claimed = client.post("/internal/jobs/claim", headers=whdrs, json={"worker_id": "test-w1"})
+        assert claimed.status_code == 200
+        job = claimed.json()["job"]
+        assert job["recording_id"] == rec_id
+        assert job["initial_prompt"] == "ABT 06, fördelningsbrunn"
+        assert job["language"] == "sv"
+
+        prog = client.post(
+            f"/internal/jobs/{job['job_id']}/progress",
+            headers=whdrs,
+            json={"worker_id": "test-w1", "stage": "transcribing", "progress_pct": 50, "progress_label": "Transkriberar…"},
+        )
+        assert prog.status_code == 200
+
+        done = client.post(
+            f"/internal/jobs/{job['job_id']}/complete",
+            headers=whdrs,
+            json={
+                "worker_id": "test-w1",
+                "playback_relpath": job["original_relpath"],
+                "duration_ms": 35000,
+                "model": "KBLab/kb-whisper-large",
+                "engine": "faster-whisper",
+                "speakers": [{"id": "d1", "name": "Talare 1", "role": "Vittne", "color_idx": 0, "source": "diarization"}],
+                "segments": [
+                    {"start_ms": 0, "end_ms": 5000, "text": "Ja, alltså, det ska ju inte vara någon fördelningsbrunn.", "speaker_id": "d1"},
+                    {"start_ms": 24000, "end_ms": 30000, "text": "Nej, precis så var det väl.", "speaker_id": "d1"},
+                ],
+            },
+        )
+        assert done.status_code == 200
+        assert done.json()["segment_count"] == 2
+        # QC ska ha fångat 19s tystnadsgap mellan 5s och 24s
+        assert len(done.json()["qc"]["silence_gaps"]) == 1
+
+        # En sen duplicate-completion får INTE skriva över ett slutfört jobb (409)
+        dup_done = client.post(
+            f"/internal/jobs/{job['job_id']}/complete",
+            headers=whdrs,
+            json={
+                "worker_id": "test-w1",
+                "playback_relpath": job["original_relpath"],
+                "duration_ms": 35000,
+                "model": "KBLab/kb-whisper-large",
+                "engine": "faster-whisper",
+                "speakers": [],
+                "segments": [{"start_ms": 0, "end_ms": 1000, "text": "överskrivning"}],
+            },
+        )
+        assert dup_done.status_code == 409
+
+        # 4. Sök i alla förhör + metadata-redigering + legal hold-spärr mot arkivering
+        srch = client.get(f"/api/cases/{case_id}/search", params={"q": '"fördelningsbrunn"'})
+        assert srch.status_code == 200
+        assert srch.json()["total"] == 1
+
+        upd_case = client.patch(f"/api/cases/{case_id}", headers=hdrs, json={"legal_hold": True})
+        assert upd_case.status_code == 200
+        assert client.delete(f"/api/recordings/{rec_id}", headers=hdrs).status_code == 409
+
+        # 5. HTTP 206 Partial Content ljudströmning + ?download=1
+        audio_resp = client.get(f"/api/recordings/{rec_id}/audio", headers={"Range": "bytes=0-1023"})
+        assert audio_resp.status_code == 206
+        assert len(audio_resp.content) == 1024
+        dl_resp = client.get(f"/api/recordings/{rec_id}/audio?download=1")
+        assert dl_resp.status_code == 200
+        assert "attachment;" in dl_resp.headers["content-disposition"]
+
+        # 6. Exportera A4 DOCX (full 64-char SHA-256 + Förhörsperson + roll), TXT, 10s-TXT, SRT, JSON (original_text)
+        docx_resp = client.get(f"/api/recordings/{rec_id}/export/docx")
+        assert docx_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(docx_resp.content)) as zf:
+            assert zf.testzip() is None
+            xml_txt = zf.read("word/document.xml").decode("utf-8")
+            assert 'w:w="11906" w:h="16838"' in xml_txt
+            assert sha64 in xml_txt
+            assert "Förhörsperson: Anna Test (Vittne)" in xml_txt
+            assert "Talare 1 (Vittne)" in xml_txt
+            assert "fördelningsbrunn" in xml_txt
+
+        assert "Talare 1 (Vittne)" in client.get(f"/api/recordings/{rec_id}/export/txt").text
+        assert "[00:00:00]" in client.get(f"/api/recordings/{rec_id}/export/txt10s").text
+        assert "00:00:00,000 --> 00:00:05,000" in client.get(f"/api/recordings/{rec_id}/export/srt").text
+        js = client.get(f"/api/recordings/{rec_id}/export/json").json()
+        assert js["schema_version"] == 2
+        assert js["segments"][0]["original_text"].startswith("Ja, alltså")
+
+
+def test_worker_ffmpeg_playback_m4a_with_ipod_muxer(tmp_path: Path):
+    if not shutil.which("ffmpeg"):
+        return
+    worker_dir = str(Path(__file__).resolve().parents[1] / "worker")
+    if worker_dir not in sys.path:
+        sys.path.insert(0, worker_dir)
+    from run_worker import _make_playback_m4a
+
+    src = tmp_path / "sample.wav"
+    dst = tmp_path / "playback.m4a"
+    src.write_bytes(_make_valid_wav_bytes(1.5))
+    dur_ms = _make_playback_m4a(src, dst)
+    assert dst.is_file() and dst.stat().st_size > 100
+    assert 1000 <= dur_ms <= 2200
+
+
+def test_realtime_broker_subscribe_publish_and_revoke():
+    from tp_app.realtime import RealtimeBroker
+
+    broker = RealtimeBroker()
+    sub = broker.subscribe("rec-1", "case-1", "user-a")
+    broker.publish_recording_event("rec-1", "op", {"rev": 1}, event_id="1")
+    msg = sub.queue.get_nowait()
+    assert msg is not None and msg["event"] == "op" and msg["id"] == "1"
+    broker.revoke_user_on_case("case-1", "user-a")
+    assert sub.queue.get_nowait() is None
+    broker.unsubscribe(sub)

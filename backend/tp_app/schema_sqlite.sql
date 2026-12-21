@@ -1,0 +1,239 @@
+-- SQLite schema för lokal utveckling och automatiska tester (speglar schema_pg.sql)
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'staff',
+    suspended INTEGER NOT NULL DEFAULT 0,
+    policy_epoch INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    csrf_token TEXT NOT NULL,
+    policy_epoch INTEGER NOT NULL DEFAULT 1,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    last_seen_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+CREATE TABLE IF NOT EXISTS cases (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    case_number TEXT NOT NULL DEFAULT '',
+    court TEXT NOT NULL DEFAULT '',
+    language TEXT NOT NULL DEFAULT 'sv',
+    initial_prompt TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL REFERENCES users(id),
+    legal_hold INTEGER NOT NULL DEFAULT 0,
+    archived_at TEXT,
+    policy_epoch INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS case_members (
+    case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'editor', 'viewer')),
+    added_by TEXT NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (case_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS case_denies (
+    case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (case_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS recordings (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    person TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    recording_part TEXT NOT NULL DEFAULT '',
+    recording_ext_id TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    original_filename TEXT NOT NULL,
+    original_relpath TEXT NOT NULL DEFAULT '',
+    playback_relpath TEXT NOT NULL DEFAULT '',
+    source_sha256 TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    model TEXT NOT NULL DEFAULT 'KBLab/kb-whisper-large',
+    engine TEXT NOT NULL DEFAULT 'kb-whisper',
+    status TEXT NOT NULL DEFAULT 'uploading'
+        CHECK (status IN ('uploading', 'queued', 'preparing_audio', 'transcribing', 'diarizing', 'ready', 'enriching_ai', 'failed')),
+    progress_pct INTEGER NOT NULL DEFAULT 0,
+    progress_label TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    qc_json TEXT NOT NULL DEFAULT '{}',
+    review_state TEXT NOT NULL DEFAULT 'unreviewed'
+        CHECK (review_state IN ('unreviewed', 'in_progress', 'reviewed')),
+    reviewed_until_ms INTEGER,
+    reviewer_name TEXT,
+    reviewed_at TEXT,
+    rev INTEGER NOT NULL DEFAULT 0,
+    last_event_hash TEXT NOT NULL DEFAULT 'GENESIS',
+    archived_at TEXT,
+    created_by TEXT NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_recordings_case ON recordings(case_id);
+
+CREATE TABLE IF NOT EXISTS speakers (
+    id TEXT PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    color_idx INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'diarization',
+    speaker_rev INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT,
+    merged_into_speaker_id TEXT REFERENCES speakers(id)
+);
+CREATE INDEX IF NOT EXISTS idx_speakers_rec ON speakers(recording_id);
+
+CREATE TABLE IF NOT EXISTS segments (
+    id TEXT PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+    order_key TEXT COLLATE BINARY NOT NULL,
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL,
+    raw_text TEXT NOT NULL,
+    text TEXT NOT NULL,
+    speaker_id TEXT REFERENCES speakers(id),
+    new_paragraph INTEGER NOT NULL DEFAULT 0,
+    edited INTEGER NOT NULL DEFAULT 0,
+    split_interpolated INTEGER NOT NULL DEFAULT 0,
+    merged INTEGER NOT NULL DEFAULT 0,
+    seg_rev INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT,
+    merged_into_segment_id TEXT REFERENCES segments(id),
+    UNIQUE (recording_id, order_key)
+);
+CREATE INDEX IF NOT EXISTS idx_segments_rec_order ON segments(recording_id, order_key);
+
+CREATE TABLE IF NOT EXISTS suggestions (
+    id TEXT PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+    segment_id TEXT REFERENCES segments(id),
+    find_text TEXT NOT NULL,
+    replace_text TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'accepted', 'dismissed', 'stale')),
+    resolved_by TEXT REFERENCES users(id),
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_suggestions_rec ON suggestions(recording_id);
+
+CREATE TABLE IF NOT EXISTS segment_leases (
+    recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+    segment_id TEXT NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_name TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (recording_id, segment_id)
+);
+
+CREATE TABLE IF NOT EXISTS transcript_events (
+    id TEXT PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE RESTRICT,
+    rev INTEGER NOT NULL,
+    client_op_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL REFERENCES users(id),
+    actor_name TEXT NOT NULL,
+    op_type TEXT NOT NULL,
+    undoes_event_id TEXT,
+    affected_segment_ids TEXT NOT NULL DEFAULT '[]',
+    before_json TEXT NOT NULL DEFAULT '{}',
+    after_json TEXT NOT NULL DEFAULT '{}',
+    prev_hash TEXT NOT NULL,
+    event_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (recording_id, rev),
+    UNIQUE (recording_id, client_op_id)
+);
+CREATE INDEX IF NOT EXISTS idx_events_rec_rev ON transcript_events(recording_id, rev);
+
+CREATE TABLE IF NOT EXISTS security_audit_events (
+    id TEXT PRIMARY KEY,
+    case_id TEXT,
+    recording_id TEXT,
+    actor_id TEXT,
+    actor_name TEXT,
+    action TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    prev_hash TEXT NOT NULL,
+    event_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_sec_audit_created ON security_audit_events(created_at);
+
+CREATE TABLE IF NOT EXISTS uploads (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    total_size INTEGER NOT NULL,
+    chunk_size INTEGER NOT NULL,
+    received_chunks TEXT NOT NULL DEFAULT '[]',
+    temp_dir TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed', 'aborted')),
+    created_by TEXT NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS transcription_jobs (
+    id TEXT PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+    stage TEXT NOT NULL DEFAULT 'queued',
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    worker_id TEXT,
+    lease_expires_at TEXT,
+    error_message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON transcription_jobs(status, lease_expires_at);
+
+CREATE TRIGGER IF NOT EXISTS trg_no_update_transcript_events
+BEFORE UPDATE ON transcript_events
+BEGIN
+    SELECT RAISE(ABORT, 'Append-only audit table transcript_events cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_no_delete_transcript_events
+BEFORE DELETE ON transcript_events
+BEGIN
+    SELECT RAISE(ABORT, 'Append-only audit table transcript_events cannot be deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_no_update_security_audit
+BEFORE UPDATE ON security_audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'Append-only audit table security_audit_events cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_no_delete_security_audit
+BEFORE DELETE ON security_audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'Append-only audit table security_audit_events cannot be deleted');
+END;
