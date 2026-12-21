@@ -7,6 +7,8 @@ services:
   api:
     container_name: tp-api
     ports: !reset []
+    # rigg:s kärna/AppArmor-profil (samma som kv-prod-oidc-idp) tillåter cap_drop: ALL + non-root men blockerar exec med no-new-privileges
+    security_opt: !reset []
     volumes:
       - ${TP_STORAGE_HOST_PATH:-/home/rigg/transcription-portal/data/files}:/storage
       - ${TP_SECRETS_HOST_PATH:-/home/rigg/transcription-portal/secrets}:/run/tp-secrets:ro
@@ -20,6 +22,7 @@ services:
 
   worker:
     container_name: tp-worker
+    security_opt: !reset []
 
 networks:
   foynet-web:
