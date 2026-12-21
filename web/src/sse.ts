@@ -2,6 +2,8 @@
  * fetch-baserad SSE-klient som rent särskiljer 401 (utgången session), 403 (policy_epoch/jäv)
  * och nätverksavbrott, samt automatiskt återansluter med Last-Event-ID.
  */
+import { appUrl } from './api';
+
 export interface SseHandlers {
   onEvent: (eventType: string, data: Record<string, unknown>, id: string | null) => void;
   onUnauthorized: () => void;
@@ -43,7 +45,7 @@ export class RecordingSseClient {
       this.abort = new AbortController();
       try {
         const res = await fetch(
-          `/api/recordings/${encodeURIComponent(this.recordingId)}/stream?since_rev=${this.lastRev}`,
+          appUrl(`/api/recordings/${encodeURIComponent(this.recordingId)}/stream?since_rev=${this.lastRev}`),
           {
             method: 'GET',
             headers: { Accept: 'text/event-stream', 'Last-Event-ID': String(this.lastRev) },

@@ -13,6 +13,7 @@ import secrets
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -27,8 +28,10 @@ from .db import CursorWrapper, Database, utcnow_iso
 
 SESSION_TTL_HOURS = 12
 OIDC_COOKIE = "tp_oidc_state"
+FOYNET_SSO_COOKIE = "tp_sso_nonce"
 _JWKS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _JWKS_TTL_S = 3600.0
+_DIR_MTIME_CACHE: dict[str, int] = {}
 
 DEV_USERS = [
     {"id": "dev-owner", "email": "anna.lind@demo.local", "display_name": "Anna Lind", "role": "staff"},
@@ -162,7 +165,7 @@ def ensure_dev_users(db: Database, settings: Settings) -> None:
                 )
 
 
-def create_session(cur: CursorWrapper, user: dict[str, Any]) -> tuple[str, str]:
+def create_session(cur: CursorWrapper, user: dict[str, Any], *, method: str | None = None) -> tuple[str, str]:
     sid = secrets.token_urlsafe(32)
     csrf = secrets.token_urlsafe(24)
     expires = (datetime.now(timezone.utc) + timedelta(hours=SESSION_TTL_HOURS)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -173,12 +176,13 @@ def create_session(cur: CursorWrapper, user: dict[str, Any]) -> tuple[str, str]:
         """,
         (sid, user["id"], csrf, int(user.get("policy_epoch", 1)), expires),
     )
+    login_method = method or ("dev" if user["id"].startswith("dev-") else "entra_oidc")
     log_security_event(
         cur,
         action="login",
         actor_id=user["id"],
         actor_name=user["display_name"],
-        detail={"method": "dev" if user["id"].startswith("dev-") else "entra_oidc"},
+        detail={"method": login_method},
     )
     return sid, csrf
 
@@ -188,7 +192,7 @@ def set_session_cookie(response: Response, settings: Settings, session_id: str) 
         key=settings.cookie_name,
         value=session_id,
         max_age=SESSION_TTL_HOURS * 3600,
-        path="/",
+        path=settings.cookie_path,
         httponly=True,
         secure=settings.cookie_secure,
         samesite="lax",
@@ -196,7 +200,7 @@ def set_session_cookie(response: Response, settings: Settings, session_id: str) 
 
 
 def clear_session_cookie(response: Response, settings: Settings) -> None:
-    response.delete_cookie(key=settings.cookie_name, path="/")
+    response.delete_cookie(key=settings.cookie_name, path=settings.cookie_path)
 
 
 def get_current_session(request: Request, db: Database, settings: Settings) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -267,7 +271,7 @@ def start_entra_oidc(settings: Settings, response: Response) -> str:
         key=OIDC_COOKIE,
         value=signed,
         max_age=600,
-        path="/api/auth/",
+        path=f"{settings.base_path}/api/auth/",
         httponly=True,
         secure=settings.cookie_secure,
         samesite="lax",
@@ -291,7 +295,7 @@ def start_entra_oidc(settings: Settings, response: Response) -> str:
 async def complete_entra_oidc(request: Request, response: Response, db: Database, settings: Settings, code: str, state: str) -> dict[str, Any]:
     raw_cookie = request.cookies.get(OIDC_COOKIE)
     data = _verify_blob(settings.session_secret, raw_cookie) if raw_cookie else None
-    response.delete_cookie(OIDC_COOKIE, path="/api/auth/")
+    response.delete_cookie(OIDC_COOKIE, path=f"{settings.base_path}/api/auth/")
     if not data or data.get("exp", 0) < int(time.time()) or not hmac.compare_digest(str(data.get("state", "")), state):
         raise HTTPException(status_code=400, detail="Ogiltigt OIDC-tillstånd (state). Försök logga in igen.")
 
@@ -360,5 +364,237 @@ async def complete_entra_oidc(request: Request, response: Response, db: Database
             user = cur.fetchone("SELECT * FROM users WHERE id = %s", (user_id,))
         assert user is not None
         sid, _ = create_session(cur, user)
+    set_session_cookie(response, settings, sid)
+    return user
+
+
+# ---------------- Foynet Microsoft SSO (befintlig verifierad Foyen Entra ID via www.foynet.se) ----------------
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def display_name_from_email(email: str) -> str:
+    local = email.split("@", 1)[0].strip()
+    if not local:
+        return email
+    parts = [p for p in local.replace("_", ".").split(".") if p]
+    formatted: list[str] = []
+    for p in parts:
+        sub = "-".join(seg[:1].upper() + seg[1:] if seg else "" for seg in p.split("-"))
+        formatted.append(sub)
+    return " ".join(formatted) or email
+
+
+def _is_allowed_email(email: str, allowed_domains: tuple[str, ...]) -> bool:
+    if "@" not in email:
+        return False
+    domain = email.rsplit("@", 1)[1].strip().lower()
+    if not domain:
+        return False
+    if not allowed_domains:
+        return False
+    return domain in allowed_domains
+
+
+def verify_foynet_oauth_jwt(token: str, secret: str, *, now_ts: float | None = None) -> dict[str, Any]:
+    """Strikt kryptografisk verifiering av kortlivad HS256-JWT från Foynets Microsoft SSO."""
+    parts = str(token or "").split(".")
+    if len(parts) != 3:
+        raise HTTPException(status_code=401, detail="Ogiltig inloggningstoken från Foynet.")
+    try:
+        header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+        payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=401, detail="Kunde inte tolka inloggningstoken från Foynet.")
+
+    if header.get("alg") != "HS256":
+        raise HTTPException(status_code=401, detail="Endast HS256 stöds för Foynet-inloggning.")
+
+    signing_input = f"{parts[0]}.{parts[1]}".encode("utf-8")
+    expected_sig = _b64url_encode(hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest())
+    if not hmac.compare_digest(parts[2], expected_sig):
+        raise HTTPException(status_code=401, detail="Ogiltig kryptografisk signatur på inloggningstoken.")
+
+    now = time.time() if now_ts is None else now_ts
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)) or float(exp) <= now:
+        raise HTTPException(status_code=401, detail="Inloggningstoken har gått ut.")
+    iat = payload.get("iat")
+    if not isinstance(iat, (int, float)) or float(iat) > now + 60 or (now - float(iat)) > 300:
+        raise HTTPException(status_code=401, detail="Inloggningstoken är inte färsk. Försök logga in igen.")
+    uid = payload.get("id")
+    if isinstance(uid, bool) or not isinstance(uid, int) or uid < 1:
+        raise HTTPException(status_code=401, detail="Ogiltigt användar-ID i inloggningstoken.")
+    return payload
+
+
+def sync_foynet_directory(db: Database, settings: Settings, *, force: bool = False) -> int:
+    """Synkar aktiva medarbetare från Foynets läsbara katalogfil (inga lösenordshashar).
+
+    Avstängda eller borttagna användare i Foynet inaktiveras automatiskt även här och får
+    sin policy_epoch höjd så att aktiva sessioner och SSE-strömmar bryts direkt.
+    """
+    if not settings.foynet_directory_file:
+        return 0
+    path = Path(settings.foynet_directory_file)
+    if not path.is_file():
+        return 0
+    mtime_ns = path.stat().st_mtime_ns
+    cache_key = str(path)
+    if not force and _DIR_MTIME_CACHE.get(cache_key) == mtime_ns:
+        return 0
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    entries = raw.get("users", []) if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        return 0
+
+    active: dict[str, dict[str, Any]] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        foynet_id = item.get("id")
+        if isinstance(foynet_id, bool) or not isinstance(foynet_id, int) or foynet_id < 1:
+            continue
+        if int(item.get("suspended") or 0) != 0:
+            continue
+        raw_role = str(item.get("role") or "default").strip().lower()
+        if raw_role == "external":
+            continue
+        email = str(item.get("email") or item.get("username") or "").strip().lower()
+        if not _is_allowed_email(email, settings.allowed_email_domains):
+            continue
+        display_name = str(item.get("display_name") or "").strip() or display_name_from_email(email)
+        uid = f"foynet:{foynet_id}"
+        active[uid] = {
+            "id": uid,
+            "email": email,
+            "display_name": display_name,
+            "role": "admin" if raw_role == "admin" else "staff",
+        }
+
+    # Skydda mot korrupt/tom katalogfil så att inte alla konton avstängs av misstag
+    if not active:
+        return 0
+
+    now = utcnow_iso()
+    with db.transaction(write=True) as cur:
+        existing_rows = cur.fetchall("SELECT id, email, display_name, role, suspended FROM users WHERE id LIKE 'foynet:%'")
+        existing_map = {r["id"]: r for r in existing_rows}
+
+        for uid, info in active.items():
+            prev = existing_map.get(uid)
+            if not prev:
+                cur.execute(
+                    """
+                    INSERT INTO users (id, email, display_name, role, suspended, policy_epoch, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, 1, %s, %s)
+                    """,
+                    (uid, info["email"], info["display_name"], info["role"], False, now, now),
+                )
+            elif (
+                prev["email"] != info["email"]
+                or prev["display_name"] != info["display_name"]
+                or prev["role"] != info["role"]
+                or bool(prev["suspended"])
+            ):
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET email = %s, display_name = %s, role = %s, suspended = %s, updated_at = %s
+                    WHERE id = %s
+                    """,
+                    (info["email"], info["display_name"], info["role"], False, now, uid),
+                )
+
+        # Inaktivera användare som inte längre är aktiva i Foynet
+        for uid, prev in existing_map.items():
+            if uid not in active and not bool(prev["suspended"]):
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET suspended = %s, policy_epoch = policy_epoch + 1, updated_at = %s
+                    WHERE id = %s
+                    """,
+                    (True, now, uid),
+                )
+                cur.execute("DELETE FROM sessions WHERE user_id = %s", (uid,))
+
+    _DIR_MTIME_CACHE[cache_key] = mtime_ns
+    return len(active)
+
+
+def start_foynet_microsoft_sso(db: Database, settings: Settings, response: Response) -> str:
+    if settings.auth_mode != "foynet_microsoft":
+        raise HTTPException(status_code=503, detail="Foynet Microsoft SSO är inte konfigurerat.")
+    sso_id = secrets.token_hex(18)
+    cookie_nonce = secrets.token_hex(18)
+    now_iso = utcnow_iso()
+    exp_iso = (datetime.now(timezone.utc) + timedelta(seconds=300)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    with db.transaction(write=True) as cur:
+        cur.execute("DELETE FROM sso_pending WHERE expires_at <= %s", (now_iso,))
+        cur.execute(
+            "INSERT INTO sso_pending (id, cookie_nonce, expires_at) VALUES (%s, %s, %s)",
+            (sso_id, cookie_nonce, exp_iso),
+        )
+
+    response.set_cookie(
+        key=FOYNET_SSO_COOKIE,
+        value=cookie_nonce,
+        max_age=300,
+        path=f"{settings.base_path}/api/auth/",
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+    )
+    return_path = f"{settings.base_path}/api/auth/callback?sso_id={sso_id}"
+    return f"{settings.foynet_sso_login_url}?redirectPath={urllib.parse.quote(return_path, safe='')}"
+
+
+def complete_foynet_microsoft_sso(
+    request: Request,
+    response: Response,
+    db: Database,
+    settings: Settings,
+    sso_id: str,
+    oauth_token: str,
+) -> dict[str, Any]:
+    cookie_nonce = request.cookies.get(FOYNET_SSO_COOKIE) or ""
+    response.delete_cookie(FOYNET_SSO_COOKIE, path=f"{settings.base_path}/api/auth/")
+    if not sso_id or not oauth_token or not cookie_nonce:
+        raise HTTPException(status_code=400, detail="Inloggningssessionen saknar nödvändiga uppgifter. Försök igen.")
+
+    now_iso = utcnow_iso()
+    with db.transaction(write=True) as cur:
+        pending = cur.fetchone("SELECT id, cookie_nonce, expires_at FROM sso_pending WHERE id = %s", (sso_id,))
+        cur.execute("DELETE FROM sso_pending WHERE id = %s", (sso_id,))
+    if not pending or str(pending["expires_at"]) <= now_iso:
+        raise HTTPException(status_code=400, detail="Inloggningssessionen har gått ut. Försök logga in igen.")
+    if not hmac.compare_digest(cookie_nonce, str(pending["cookie_nonce"])):
+        raise HTTPException(status_code=400, detail="Ogiltig inloggningssession. Försök logga in igen.")
+
+    secret_path = Path(settings.foynet_jwt_secret_file)
+    if not secret_path.is_file():
+        raise HTTPException(status_code=503, detail="Signeringsnyckel för Foynet SSO saknas.")
+    jwt_secret = secret_path.read_text(encoding="utf-8").strip()
+    payload = verify_foynet_oauth_jwt(oauth_token, jwt_secret)
+
+    # Synka färsk katalog innan vi godkänner användaren
+    sync_foynet_directory(db, settings)
+    user_id = f"foynet:{int(payload['id'])}"
+
+    with db.transaction(write=True) as cur:
+        user = cur.fetchone("SELECT * FROM users WHERE id = %s", (user_id,))
+        if not user or bool(user["suspended"]):
+            raise HTTPException(
+                status_code=403,
+                detail="Kontot är inte behörigt i Transkriberingsportalen (kräver aktivt @foyen.se-konto).",
+            )
+        if not _is_allowed_email(str(user["email"]), settings.allowed_email_domains):
+            raise HTTPException(status_code=403, detail="Endast behöriga Foyen-konton har åtkomst.")
+        sid, _ = create_session(cur, user, method="foynet_microsoft_sso")
+
     set_session_cookie(response, settings, sid)
     return user

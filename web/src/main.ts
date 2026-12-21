@@ -1,5 +1,5 @@
 import './styles.css';
-import { ApiError, api, setCsrfToken } from './api';
+import { ApiError, api, appUrl, setCsrfToken } from './api';
 import { RecordingSseClient } from './sse';
 import type {
   AuthState,
@@ -401,7 +401,7 @@ async function goRecording(recId: string, jumpToSec: number | null = null): Prom
   try {
     snapshot = await api.getSnapshot(recId);
     if (snapshot.recording.has_audio) {
-      audio.src = `/api/recordings/${encodeURIComponent(recId)}/audio`;
+      audio.src = appUrl(`/api/recordings/${encodeURIComponent(recId)}/audio`);
       audio.load();
     }
     const savedDraft = sessionStorage.getItem(`tp_draft_${recId}`);
@@ -654,7 +654,7 @@ function renderLogin(): void {
         ${FOYEN_SVG}
         <h1>Transkribering</h1>
         ${notice ? `<div class="notice-bar ${notice.kind === 'conflict' ? 'conflict' : ''}"><span>${esc(notice.text)}</span></div>` : ''}
-        <a href="/api/auth/login" class="btn-primary" style="width:100%;justify-content:center">Logga in med Foyen-konto</a>
+        <a href="${appUrl('/api/auth/login')}" class="btn-primary" style="width:100%;justify-content:center">Logga in med Foyen-konto</a>
         ${devList}
       </div>
     </div>`;
@@ -942,13 +942,13 @@ function renderRecordingScreen(): string {
   let primaryBtnHtml = '';
   let secondaryBtnHtml = '';
   const exportMenuItems = `
-    <a class="meny-rad" href="/api/recordings/${encodeURIComponent(rec.id)}/export/docx">Word (.docx)</a>
+    <a class="meny-rad" href="${appUrl(`/api/recordings/${encodeURIComponent(rec.id)}/export/docx`)}">Word (.docx)</a>
     <button type="button" class="meny-rad" id="btn-copy-word">Kopiera för Word</button>
-    <a class="meny-rad" href="/api/recordings/${encodeURIComponent(rec.id)}/export/txt">Text (.txt)</a>
-    <a class="meny-rad" href="/api/recordings/${encodeURIComponent(rec.id)}/export/txt10s">10 s-lästext (.txt)</a>
-    <a class="meny-rad" href="/api/recordings/${encodeURIComponent(rec.id)}/export/srt">Undertexter (.srt)</a>
-    <a class="meny-rad" href="/api/recordings/${encodeURIComponent(rec.id)}/export/json">JSON (Schema v2)</a>
-    ${rec.has_audio ? `<div class="meny-sep"></div><a class="meny-rad" href="/api/recordings/${encodeURIComponent(rec.id)}/audio?download=1">Ljudfil (.m4a)</a>` : ''}`;
+    <a class="meny-rad" href="${appUrl(`/api/recordings/${encodeURIComponent(rec.id)}/export/txt`)}">Text (.txt)</a>
+    <a class="meny-rad" href="${appUrl(`/api/recordings/${encodeURIComponent(rec.id)}/export/txt10s`)}">10 s-lästext (.txt)</a>
+    <a class="meny-rad" href="${appUrl(`/api/recordings/${encodeURIComponent(rec.id)}/export/srt`)}">Undertexter (.srt)</a>
+    <a class="meny-rad" href="${appUrl(`/api/recordings/${encodeURIComponent(rec.id)}/export/json`)}">JSON (Schema v2)</a>
+    ${rec.has_audio ? `<div class="meny-sep"></div><a class="meny-rad" href="${appUrl(`/api/recordings/${encodeURIComponent(rec.id)}/audio?download=1`)}">Ljudfil (.m4a)</a>` : ''}`;
 
   if (canEdit && pendingSugs.length > 0) {
     primaryBtnHtml = `<button type="button" class="btn-primary" id="btn-primary-sugs">Granska förslag (${pendingSugs.length})</button>`;
@@ -957,7 +957,7 @@ function renderRecordingScreen(): string {
     primaryBtnHtml = `<button type="button" class="btn-primary" id="btn-primary-review">Markera korrekturläst</button>`;
     secondaryBtnHtml = `<details class="meny"><summary class="btn-outline">Exportera ▾</summary><div class="meny-panel">${exportMenuItems}</div></details>`;
   } else if (canEdit) {
-    primaryBtnHtml = `<a class="btn-primary" href="/api/recordings/${encodeURIComponent(rec.id)}/export/docx">Exportera Word</a>`;
+    primaryBtnHtml = `<a class="btn-primary" href="${appUrl(`/api/recordings/${encodeURIComponent(rec.id)}/export/docx`)}">Exportera Word</a>`;
     secondaryBtnHtml = `<details class="meny"><summary class="btn-outline">Fler format ▾</summary><div class="meny-panel">${exportMenuItems}</div></details>`;
   }
 

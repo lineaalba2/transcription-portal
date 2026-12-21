@@ -26,11 +26,14 @@ from .auth import (
     DEV_USERS,
     clear_session_cookie,
     complete_entra_oidc,
+    complete_foynet_microsoft_sso,
     create_session,
     ensure_dev_users,
     get_current_session,
     set_session_cookie,
     start_entra_oidc,
+    start_foynet_microsoft_sso,
+    sync_foynet_directory,
     verify_csrf_and_origin,
 )
 from .config import Settings, load_settings
@@ -136,6 +139,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         db.init_schema()
         ensure_dev_users(db, cfg)
+        if cfg.auth_mode == "foynet_microsoft":
+            sync_foynet_directory(db, cfg, force=True)
         if cfg.seed_demo_on_startup:
             seed_demo_data(db, cfg)
         broker.attach_loop(asyncio.get_running_loop())
@@ -181,6 +186,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return resp
 
     def _require_auth(request: Request, *, require_csrf: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+        if cfg.auth_mode == "foynet_microsoft":
+            sync_foynet_directory(db, cfg)
         user, sess = get_current_session(request, db, cfg)
         if require_csrf:
             verify_csrf_and_origin(request, cfg, sess)
@@ -220,16 +227,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/auth/login")
     def auth_login():
-        resp = RedirectResponse(url="/", status_code=302)
-        url = start_entra_oidc(cfg, resp)
+        resp = RedirectResponse(url=f"{cfg.base_path}/", status_code=302)
+        if cfg.auth_mode == "foynet_microsoft":
+            url = start_foynet_microsoft_sso(db, cfg, resp)
+        else:
+            url = start_entra_oidc(cfg, resp)
         resp.headers["location"] = url
+        resp.headers["cache-control"] = "no-store"
         return resp
 
     @app.get("/api/auth/callback")
-    async def auth_callback(request: Request, code: str = "", state: str = ""):
+    async def auth_callback(
+        request: Request,
+        code: str = "",
+        state: str = "",
+        sso_id: str = "",
+        oauthToken: str = "",
+    ):
+        resp = RedirectResponse(url=f"{cfg.base_path}/", status_code=303)
+        resp.headers["cache-control"] = "no-store"
+        if cfg.auth_mode == "foynet_microsoft":
+            complete_foynet_microsoft_sso(request, resp, db, cfg, sso_id, oauthToken)
+            return resp
         if not code or not state:
             raise HTTPException(status_code=400, detail="Saknar code/state från Entra ID.")
-        resp = RedirectResponse(url="/", status_code=302)
         await complete_entra_oidc(request, resp, db, cfg, code, state)
         return resp
 
@@ -359,6 +380,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/cases/{case_id}")
     def get_case(case_id: str, request: Request):
         user, _ = _require_auth(request)
+        if cfg.auth_mode == "foynet_microsoft":
+            sync_foynet_directory(db, cfg)
         with db.transaction(write=True) as cur:
             dec = check_case_access(cur, case_id=case_id, user=user, min_role="viewer")
             case_row = cur.fetchone("SELECT * FROM cases WHERE id = %s AND archived_at IS NULL", (case_id,))

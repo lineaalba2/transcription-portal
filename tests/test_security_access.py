@@ -188,3 +188,160 @@ def test_entra_jwks_signature_and_claim_validation():
     with pytest.raises(HTTPException) as exc:
         verify_entra_id_token_claims(good, jwks_keys=[jwk], tenant_id="tid-123", client_id="cid-456", expected_nonce="nonce-789", allowed_group_id="grp-other", now_ts=now)
     assert exc.value.status_code == 403
+
+
+def _sign_hs256_jwt(secret: str, claims: dict, *, alg: str = "HS256") -> str:
+    import hashlib
+    import hmac
+
+    hdr = _b64u(json.dumps({"alg": alg, "typ": "JWT"}).encode("utf-8"))
+    pld = _b64u(json.dumps(claims).encode("utf-8"))
+    sig = hmac.new(secret.encode("utf-8"), f"{hdr}.{pld}".encode("utf-8"), hashlib.sha256).digest()
+    return f"{hdr}.{pld}.{_b64u(sig)}"
+
+
+def test_foynet_microsoft_sso_security_and_directory_sync(tmp_path):
+    from tp_app.auth import verify_foynet_oauth_jwt
+    from tp_app.config import Settings
+    from tp_app.main import create_app
+
+    secret = "super-test-foynet-jwt-secret-32chars!!"
+    now = int(time.time())
+    good_tok = _sign_hs256_jwt(secret, {"id": 42, "iat": now - 5, "exp": now + 300})
+    assert verify_foynet_oauth_jwt(good_tok, secret, now_ts=now)["id"] == 42
+
+    # Manipulerad signatur -> 401
+    with pytest.raises(HTTPException) as exc:
+        verify_foynet_oauth_jwt(good_tok[:-4] + "XXXX", secret, now_ts=now)
+    assert exc.value.status_code == 401
+
+    # alg=none -> 401
+    none_tok = _sign_hs256_jwt(secret, {"id": 42, "iat": now - 5, "exp": now + 300}, alg="none")
+    with pytest.raises(HTTPException) as exc:
+        verify_foynet_oauth_jwt(none_tok, secret, now_ts=now)
+    assert exc.value.status_code == 401
+
+    # För gammal iat (>300s) -> 401
+    stale_tok = _sign_hs256_jwt(secret, {"id": 42, "iat": now - 360, "exp": now + 300})
+    with pytest.raises(HTTPException) as exc:
+        verify_foynet_oauth_jwt(stale_tok, secret, now_ts=now)
+    assert exc.value.status_code == 401
+
+    # End-to-end flöde med subpath /transkribering + replay-skydd + automatisk avstängning
+    secret_file = tmp_path / "istlegal-jwt-secret"
+    secret_file.write_text(secret, encoding="utf-8")
+    dir_file = tmp_path / "foynet-directory.json"
+    dir_file.write_text(
+        json.dumps(
+            {
+                "users": [
+                    {"id": 42, "email": "sara.ek@demo.local", "display_name": "Sara Ek", "role": "default", "suspended": 0},
+                    {"id": 99, "email": "ext@other.example", "display_name": "Extern", "role": "default", "suspended": 0},
+                    {"id": 100, "email": "ext2@demo.local", "display_name": "Extern Roll", "role": "external", "suspended": 0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = Settings(
+        env="test",
+        base_url="https://www.foynet.se/transkribering",
+        database_url=f"sqlite:///{tmp_path / 'sso.db'}",
+        storage_dir=tmp_path / "storage",
+        session_secret="a" * 40,
+        worker_token="b" * 40,
+        dev_auth=False,
+        entra_tenant_id="",
+        entra_client_id="",
+        entra_client_secret="",
+        entra_allowed_group_id="",
+        foynet_jwt_secret_file=str(secret_file),
+        foynet_directory_file=str(dir_file),
+        foynet_sso_login_url="https://www.foynet.se/api/auth/oauth/microsoft/login",
+        allowed_email_domains=("demo.local",),
+        use_x_accel_redirect=False,
+        x_accel_prefix="/internal-audio",
+        local_ai_base_url="",
+        local_ai_token="",
+        local_ai_model="",
+        max_upload_bytes=1024 * 1024,
+        cookie_secure=True,
+        seed_demo_on_startup=False,
+    )
+    assert cfg.base_path == "/transkribering"
+    assert cfg.cookie_path == "/transkribering/"
+    assert cfg.cookie_name == "tp_session"
+    assert cfg.auth_mode == "foynet_microsoft"
+
+    app = create_app(cfg)
+    with TestClient(app, base_url="https://www.foynet.se") as client:
+        # 1. Starta login -> 302 till Foynet Microsoft SSO + tp_sso_nonce-cookie
+        r_start = client.get("/api/auth/login", follow_redirects=False)
+        assert r_start.status_code == 302
+        loc = r_start.headers["location"]
+        assert loc.startswith("https://www.foynet.se/api/auth/oauth/microsoft/login?redirectPath=")
+        import urllib.parse
+
+        redir_path = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)["redirectPath"][0]
+        assert redir_path.startswith("/transkribering/api/auth/callback?sso_id=")
+        sso_id = urllib.parse.parse_qs(urllib.parse.urlparse(redir_path).query)["sso_id"][0]
+
+        # TestClient skickar cookies som matchar Path=/transkribering/api/auth/ endast om vi läser den ur Set-Cookie
+        set_cookie_hdr = r_start.headers.get("set-cookie", "")
+        assert "tp_sso_nonce=" in set_cookie_hdr
+        nonce_val = set_cookie_hdr.split("tp_sso_nonce=", 1)[1].split(";", 1)[0]
+
+        # 2. Extern användare (id=99, fel domän) -> nekas med 403
+        bad_user_tok = _sign_hs256_jwt(secret, {"id": 99, "iat": now, "exp": now + 300})
+        r_start2 = client.get("/api/auth/login", follow_redirects=False)
+        redir2 = urllib.parse.parse_qs(urllib.parse.urlparse(r_start2.headers["location"]).query)["redirectPath"][0]
+        sso_id2 = urllib.parse.parse_qs(urllib.parse.urlparse(redir2).query)["sso_id"][0]
+        nonce2 = r_start2.headers["set-cookie"].split("tp_sso_nonce=", 1)[1].split(";", 1)[0]
+        r_deny = client.get(
+            f"/api/auth/callback?sso_id={sso_id2}&oauthToken={bad_user_tok}",
+            cookies={"tp_sso_nonce": nonce2},
+            follow_redirects=False,
+        )
+        assert r_deny.status_code == 403
+
+        # 3. Giltig Foyen-användare (id=42) -> 303 till /transkribering/ + sessionscookie
+        r_cb = client.get(
+            f"/api/auth/callback?sso_id={sso_id}&oauthToken={good_tok}",
+            cookies={"tp_sso_nonce": nonce_val},
+            follow_redirects=False,
+        )
+        assert r_cb.status_code == 303
+        assert r_cb.headers["location"] == "/transkribering/"
+        sess_hdr = [h for h in r_cb.headers.get_list("set-cookie") if h.startswith("tp_session=")]
+        assert sess_hdr and "Path=/transkribering/" in sess_hdr[0] and "HttpOnly" in sess_hdr[0] and "Secure" in sess_hdr[0]
+        sess_val = sess_hdr[0].split("tp_session=", 1)[1].split(";", 1)[0]
+
+        # 4. Replay av samma sso_id -> 400
+        r_replay = client.get(
+            f"/api/auth/callback?sso_id={sso_id}&oauthToken={good_tok}",
+            cookies={"tp_sso_nonce": nonce_val},
+            follow_redirects=False,
+        )
+        assert r_replay.status_code == 400
+
+        # 5. Autentiserat anrop fungerar
+        r_me = client.get("/api/auth/me", cookies={"tp_session": sess_val})
+        assert r_me.status_code == 200
+        assert r_me.json()["authenticated"] is True
+        assert r_me.json()["user"]["email"] == "sara.ek@demo.local"
+
+        # 6. Användaren tas bort/stängs av i Foynet-katalogen -> sessionen bryts automatiskt
+        time.sleep(0.02)
+        dir_file.write_text(
+            json.dumps(
+                {
+                    "users": [
+                        {"id": 43, "email": "other.staff@demo.local", "display_name": "Other Staff", "role": "default", "suspended": 0}
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_cases_after = client.get("/api/cases", cookies={"tp_session": sess_val})
+        assert r_cases_after.status_code in (401, 403)

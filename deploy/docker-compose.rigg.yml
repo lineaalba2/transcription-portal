@@ -7,6 +7,9 @@ services:
   api:
     container_name: tp-api
     ports: !reset []
+    volumes:
+      - ${TP_STORAGE_HOST_PATH:-/home/rigg/transcription-portal/data/files}:/storage
+      - ${TP_SECRETS_HOST_PATH:-/home/rigg/transcription-portal/secrets}:/run/tp-secrets:ro
     networks:
       - tp_internal
       - tp_egress

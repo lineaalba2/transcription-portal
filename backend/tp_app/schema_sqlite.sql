@@ -24,6 +24,12 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
+CREATE TABLE IF NOT EXISTS sso_pending (
+    id TEXT PRIMARY KEY,
+    cookie_nonce TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS cases (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,

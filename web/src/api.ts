@@ -12,6 +12,17 @@ import type {
 
 let csrfToken: string | null = null;
 
+export const APP_BASE = (() => {
+  if (typeof window === 'undefined') return '';
+  const p = window.location.pathname;
+  if (p === '/transkribering' || p.startsWith('/transkribering/')) return '/transkribering';
+  return '';
+})();
+
+export function appUrl(path: string): string {
+  return `${APP_BASE}${path}`;
+}
+
 export function setCsrfToken(tok: string | null): void {
   csrfToken = tok;
 }
@@ -45,7 +56,7 @@ async function req<T>(url: string, init: RequestInit = {}): Promise<T> {
   if (init.body && typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const res = await fetch(url, { ...init, headers, credentials: 'same-origin' });
+  const res = await fetch(appUrl(url), { ...init, headers, credentials: 'same-origin' });
   const text = await res.text();
   let data: unknown = null;
   try {
@@ -157,7 +168,7 @@ export const api = {
       const slice = file.slice(start, end);
       const headers = new Headers();
       if (csrfToken) headers.set('X-CSRF-Token', csrfToken);
-      const res = await fetch(`/api/uploads/${encodeURIComponent(init.upload_id)}/chunks/${idx}`, {
+      const res = await fetch(appUrl(`/api/uploads/${encodeURIComponent(init.upload_id)}/chunks/${idx}`), {
         method: 'PUT',
         headers,
         body: slice,

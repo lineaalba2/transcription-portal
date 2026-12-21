@@ -45,14 +45,40 @@ class Settings:
     max_upload_bytes: int
     cookie_secure: bool
     seed_demo_on_startup: bool
+    foynet_jwt_secret_file: str = ""
+    foynet_directory_file: str = ""
+    foynet_sso_login_url: str = "https://www.foynet.se/api/auth/oauth/microsoft/login"
+    allowed_email_domains: tuple[str, ...] = ()
 
     @property
     def is_postgres(self) -> bool:
         return self.database_url.startswith(("postgres://", "postgresql://"))
 
     @property
+    def base_path(self) -> str:
+        raw = urllib.parse.urlparse(self.base_url).path.rstrip("/")
+        return raw if raw and raw != "/" else ""
+
+    @property
+    def cookie_path(self) -> str:
+        return f"{self.base_path}/" if self.base_path else "/"
+
+    @property
     def cookie_name(self) -> str:
-        return "__Host-tp_session" if self.cookie_secure else "tp_session_dev"
+        if not self.cookie_secure:
+            return "tp_session_dev"
+        # RFC 6265bis: __Host- kräver Path=/; på subpath använder vi host-only Secure HttpOnly SameSite=Lax med Path=/subpath/
+        return "__Host-tp_session" if not self.base_path else "tp_session"
+
+    @property
+    def auth_mode(self) -> str:
+        if self.foynet_jwt_secret_file and self.foynet_directory_file:
+            return "foynet_microsoft"
+        if self.entra_tenant_id and self.entra_client_id and self.entra_client_secret:
+            return "entra_oidc"
+        if self.dev_auth:
+            return "dev"
+        return "none"
 
 
 def load_settings() -> Settings:
@@ -70,7 +96,17 @@ def load_settings() -> Settings:
     entra_client_id = os.environ.get("TP_ENTRA_CLIENT_ID", "").strip()
     entra_client_secret = os.environ.get("TP_ENTRA_CLIENT_SECRET", "").strip()
     entra_allowed_group_id = os.environ.get("TP_ENTRA_ALLOWED_GROUP_ID", "").strip()
-    use_x_accel = os.environ.get("TP_USE_X_ACCEL_REDIRECT", "1" if env == "production" else "0").strip() in ("1", "true", "yes")
+    foynet_jwt_secret_file = os.environ.get("TP_FOYNET_JWT_SECRET_FILE", "").strip()
+    foynet_directory_file = os.environ.get("TP_FOYNET_DIRECTORY_FILE", "").strip()
+    foynet_sso_login_url = os.environ.get(
+        "TP_FOYNET_SSO_LOGIN_URL",
+        "https://www.foynet.se/api/auth/oauth/microsoft/login",
+    ).strip()
+    raw_domains = os.environ.get("TP_ALLOWED_EMAIL_DOMAINS", "").strip()
+    allowed_email_domains = tuple(
+        d.strip().lower().lstrip("@") for d in raw_domains.split(",") if d.strip()
+    )
+    use_x_accel = os.environ.get("TP_USE_X_ACCEL_REDIRECT", "0").strip() in ("1", "true", "yes")
     x_accel_prefix = os.environ.get("TP_X_ACCEL_PREFIX", "/internal-audio").rstrip("/")
     local_ai_base_url = os.environ.get("TP_LOCAL_AI_BASE_URL", "").rstrip("/")
     local_ai_token = os.environ.get("TP_LOCAL_AI_TOKEN", "").strip()
@@ -78,6 +114,9 @@ def load_settings() -> Settings:
     max_upload_bytes = int(os.environ.get("TP_MAX_UPLOAD_BYTES", str(4 * 1024 * 1024 * 1024)))
     cookie_secure = base_url.startswith("https://") or env == "production"
     seed_demo = os.environ.get("TP_SEED_DEMO", "0").strip() in ("1", "true", "yes")
+
+    has_entra = bool(entra_tenant_id and entra_client_id and entra_client_secret)
+    has_foynet = bool(foynet_jwt_secret_file and foynet_directory_file)
 
     if env == "production":
         if dev_auth:
@@ -88,10 +127,21 @@ def load_settings() -> Settings:
             raise RuntimeError("TP_SESSION_SECRET måste vara minst 32 slumpmässiga tecken i produktion.")
         if len(worker_token) < 32 or "change-me" in worker_token:
             raise RuntimeError("TP_WORKER_TOKEN måste vara minst 32 slumpmässiga tecken i produktion.")
-        if not (entra_tenant_id and entra_client_id and entra_client_secret):
-            raise RuntimeError("Entra ID OIDC (TENANT_ID, CLIENT_ID, CLIENT_SECRET) krävs i produktion.")
-        if not entra_allowed_group_id:
+        if not (has_entra or has_foynet):
+            raise RuntimeError(
+                "Produktion kräver antingen Entra ID OIDC (TP_ENTRA_*) eller Foynet Microsoft SSO (TP_FOYNET_*)."
+            )
+        if has_entra and not has_foynet and not entra_allowed_group_id:
             raise RuntimeError("TP_ENTRA_ALLOWED_GROUP_ID krävs i produktion för att begränsa inloggning till behörig grupp.")
+        if has_foynet:
+            if not Path(foynet_jwt_secret_file).is_file():
+                raise RuntimeError("TP_FOYNET_JWT_SECRET_FILE saknas på disk.")
+            if not Path(foynet_directory_file).is_file():
+                raise RuntimeError("TP_FOYNET_DIRECTORY_FILE saknas på disk.")
+            if not foynet_sso_login_url.startswith("https://"):
+                raise RuntimeError("TP_FOYNET_SSO_LOGIN_URL måste använda https://.")
+            if not allowed_email_domains:
+                raise RuntimeError("TP_ALLOWED_EMAIL_DOMAINS krävs i produktion med Foynet Microsoft SSO.")
         if not base_url.startswith("https://"):
             raise RuntimeError("TP_BASE_URL måste använda https:// i produktion.")
         if local_ai_base_url and not _is_internal_ai_url(local_ai_base_url):
@@ -110,6 +160,10 @@ def load_settings() -> Settings:
         entra_client_id=entra_client_id,
         entra_client_secret=entra_client_secret,
         entra_allowed_group_id=entra_allowed_group_id,
+        foynet_jwt_secret_file=foynet_jwt_secret_file,
+        foynet_directory_file=foynet_directory_file,
+        foynet_sso_login_url=foynet_sso_login_url,
+        allowed_email_domains=allowed_email_domains,
         use_x_accel_redirect=use_x_accel,
         x_accel_prefix=x_accel_prefix,
         local_ai_base_url=local_ai_base_url,
