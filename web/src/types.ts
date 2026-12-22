@@ -3,6 +3,8 @@ export interface User {
   email: string;
   display_name: string;
   role: string;
+  foynet_role?: string;
+  can_manage_settings?: boolean;
 }
 
 export interface AuthState {

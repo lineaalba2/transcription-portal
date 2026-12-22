@@ -27,6 +27,10 @@ export function setCsrfToken(tok: string | null): void {
   csrfToken = tok;
 }
 
+export function getCsrfToken(): string | null {
+  return csrfToken;
+}
+
 export class ApiError extends Error {
   status: number;
   detail: unknown;

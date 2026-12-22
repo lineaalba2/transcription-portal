@@ -32,6 +32,15 @@ FOYNET_SSO_COOKIE = "tp_sso_nonce"
 _JWKS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _JWKS_TTL_S = 3600.0
 _DIR_MTIME_CACHE: dict[str, int] = {}
+_FOYNET_ROLE_BY_UID: dict[str, str] = {}
+
+
+def get_foynet_role(user: dict[str, Any]) -> str:
+    """Return raw Foynet role (admin/manager/superuser/partner/default) for UI parity."""
+    raw = _FOYNET_ROLE_BY_UID.get(str(user.get("id") or ""))
+    if raw:
+        return raw
+    return "admin" if user.get("role") == "admin" else "default"
 
 DEV_USERS = [
     {"id": "dev-owner", "email": "anna.lind@demo.local", "display_name": "Anna Lind", "role": "staff"},
@@ -486,11 +495,15 @@ def sync_foynet_directory(db: Database, settings: Settings, *, force: bool = Fal
             "email": email,
             "display_name": display_name,
             "role": "admin" if raw_role == "admin" else "staff",
+            "foynet_role": raw_role,
         }
 
     # Skydda mot korrupt/tom katalogfil så att inte alla konton avstängs av misstag
     if not active:
         return 0
+
+    for uid, info in active.items():
+        _FOYNET_ROLE_BY_UID[uid] = info["foynet_role"]
 
     now = utcnow_iso()
     with db.transaction(write=True) as cur:

@@ -30,6 +30,7 @@ from .auth import (
     create_session,
     ensure_dev_users,
     get_current_session,
+    get_foynet_role,
     set_session_cookie,
     start_entra_oidc,
     start_foynet_microsoft_sso,
@@ -176,12 +177,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         resp.headers["Referrer-Policy"] = "no-referrer"
         resp.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "media-src 'self' blob:; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'"
+            "font-src 'self'; media-src 'self' blob:; connect-src 'self'; img-src 'self' data:; "
+            "frame-ancestors 'none'; base-uri 'self'"
         )
         if request.url.path.startswith("/api/"):
             resp.headers["Cache-Control"] = "private, no-store"
         elif request.url.path.startswith("/assets/"):
             resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        elif request.url.path.startswith(("/fonts/", "/brand/")) or request.url.path in ("/favicon.png", "/favicon.ico"):
+            resp.headers["Cache-Control"] = "public, max-age=86400"
         else:
             resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         return resp
@@ -210,9 +214,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def auth_me(request: Request):
         try:
             user, sess = get_current_session(request, db, cfg)
+            foynet_role = get_foynet_role(user)
+            user_out = {
+                **user,
+                "foynet_role": foynet_role,
+                "can_manage_settings": foynet_role in ("admin", "manager"),
+            }
             return {
                 "authenticated": True,
-                "user": user,
+                "user": user_out,
                 "csrf_token": sess["csrf_token"],
                 "dev_auth": cfg.dev_auth,
                 "dev_users": DEV_USERS if cfg.dev_auth else [],
@@ -1246,9 +1256,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ---------------- Statisk SPA-leverans ----------------
     if STATIC_DIR.is_dir():
-        assets_dir = STATIC_DIR / "assets"
-        if assets_dir.is_dir():
-            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+        for static_sub in ("assets", "fonts", "brand"):
+            sub_dir = STATIC_DIR / static_sub
+            if sub_dir.is_dir():
+                app.mount(f"/{static_sub}", StaticFiles(directory=sub_dir), name=static_sub)
+
+        @app.get("/theme-init.js")
+        def theme_init_js():
+            script = STATIC_DIR / "theme-init.js"
+            if script.is_file():
+                return FileResponse(script, media_type="application/javascript")
+            raise HTTPException(status_code=404, detail="Not found")
 
         @app.get("/favicon.png")
         @app.get("/favicon.ico")
@@ -1258,9 +1276,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return FileResponse(fav, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
             raise HTTPException(status_code=404, detail="Not found")
 
+        _STATIC_EXTS = (".png", ".svg", ".ico", ".jpg", ".jpeg", ".webp", ".ttf", ".otf", ".woff", ".woff2", ".js", ".css", ".map")
+
         @app.get("/{full_path:path}")
         def spa_fallback(full_path: str):
-            if full_path.startswith(("api/", "internal/")):
+            lower = full_path.lower()
+            if lower.startswith(("api/", "internal/", "assets/", "fonts/", "brand/")) or lower.endswith(_STATIC_EXTS):
                 raise HTTPException(status_code=404, detail="Not found")
             index_file = STATIC_DIR / "index.html"
             if index_file.is_file():

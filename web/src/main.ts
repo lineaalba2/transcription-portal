@@ -1,6 +1,7 @@
 import './styles.css';
-import { ApiError, api, appUrl, setCsrfToken } from './api';
+import { APP_BASE, ApiError, api, appUrl, getCsrfToken, setCsrfToken } from './api';
 import { RecordingSseClient } from './sse';
+import { getThemeMode, initThemeSync, setThemeMode, type ThemeMode } from './theme';
 import type {
   AuthState,
   CaseDeny,
@@ -18,14 +19,6 @@ import type {
 } from './types';
 
 const appEl = document.getElementById('app')!;
-
-const FOYEN_SVG = `<svg class="foyen-svg" viewBox="0 0 506.831 83.0385" role="img" aria-label="Foyen">
-  <path d="M0 83.0382 17.2369 83.0382 17.2369 47.5983 64.6451 47.5983 64.6451 35.2118 17.2369 35.2117 17.2369 12.9612 72.7592 12.9612 72.7592 0 0 0 0 83.0382Z"/>
-  <path d="M162.261 7.2174C155.172 3.6705 146.768 1.6563 137.584 1.6563L137.582 1.6563C110.647 1.6563 90.413 18.9696 90.413 41.5185L90.413 41.5199C90.413 51.2972 94.2192 60.0887 100.724 66.9127L88.5959 78.6535 88.5959 83.0384 104.987 83.0384C104.987 83.0384 108.353 79.9963 112.905 75.821 119.994 79.3679 128.398 81.3821 137.581 81.3821L137.584 81.3821C164.519 81.3821 184.753 64.0688 184.753 41.5199L184.753 41.5185C184.753 31.7412 180.947 22.9497 174.441 16.1257L186.57 4.3849 186.57 0 170.179 0C170.179 0 166.812 3.0425 162.261 7.2174ZM168.692 41.5192 168.692 41.5199C168.692 56.9087 155.416 68.9852 137.584 68.9852L137.582 68.9852C119.75 68.9852 106.474 56.9087 106.474 41.5199L106.474 41.5185C106.474 26.1297 119.75 14.0532 137.582 14.0532L137.584 14.0532C155.416 14.0532 168.692 26.1297 168.692 41.5185L168.692 41.5192Z"/>
-  <path d="M282.149 0C282.149 0 254.389 25.2561 250.59 30.1883L250.516 30.1883C246.717 25.2561 218.957 0 218.957 0L202.566 0 202.566 4.3847 241.83 42.5749 241.83 83.0384 259.276 83.0384 259.276 42.5749 298.539 4.3847 298.539 0 282.149 0Z"/>
-  <path d="M319.104 0.0002 319.104 83.0385 391.967 83.0385 391.967 70.0787 336.341 70.0787 336.341 45.9929 383.856 45.9929 383.856 33.6052 336.341 33.6051 336.341 12.9612 391.967 12.9611 391.967 0.0002 319.104 0.0002Z"/>
-  <path d="M489.593 0.0002C489.593 0.0002 489.593 52.1855 489.863 59.9851L489.593 60.0992C483.893 53.4475 478.191 46.91 472.086 40.0286L436.526 0 419.695 0 419.695 83.0384 436.934 83.0384C436.934 83.0384 436.934 48.1717 436.934 48.1717L436.934 48.1717C436.934 39.3399 436.934 30.8531 436.661 23.0537L436.934 22.9394C442.634 29.5911 448.333 36.1288 454.441 43.01L489.998 83.0384 506.831 83.0384 506.831 0 489.593 0Z"/>
-</svg>`;
 
 function esc(s: unknown): string {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
@@ -190,7 +183,6 @@ let notice: { text: string; kind: 'info' | 'conflict'; copyText?: string } | nul
 let uploadProgress: { pct: number; label: string } | null = null;
 let activePlayingSegId: string | null = null;
 let followAudio = true;
-let chipClickTimer: number | null = null;
 
 // Ljudspelare
 const audio = new Audio();
@@ -425,7 +417,13 @@ function connectSse(recId: string, sinceRev: number): void {
       sseStatus = st;
       const el = document.getElementById('live-status');
       if (el) {
-        el.innerHTML = `<span class="live-dot ${st === 'reconnecting' ? 'reconnecting' : ''}"></span> ${st === 'connected' ? `Live · v${snapshot?.recording.rev ?? 0}` : 'Återansluter…'}`;
+        if (st === 'reconnecting') {
+          el.hidden = false;
+          el.innerHTML = `<span class="live-dot reconnecting"></span> Återansluter…`;
+        } else {
+          el.hidden = true;
+          el.innerHTML = '';
+        }
       }
     },
     onUnauthorized() {
@@ -611,40 +609,148 @@ function cancelEditSegment(): void {
 }
 
 // ---------------- Rendering ----------------
+const FOYNET_ROLE_LABELS: Record<string, string> = {
+  admin: 'Administratör',
+  manager: 'Chef',
+  superuser: 'Superuser',
+  partner: 'Delägare',
+  default: 'Användare',
+};
+
+function renderFoynetLogo(): string {
+  return `
+    <img src="${appUrl('/brand/foynet-logo.png')}" alt="Foynet" class="foynet-logo-img foynet-logo-light" />
+    <img src="${appUrl('/brand/foynet-logo-dark.png')}" alt="Foynet" class="foynet-logo-img foynet-logo-dark" />`;
+}
+
+function userInitials(user: User | null): string {
+  const base = (user?.email || user?.display_name || '?').split('@')[0];
+  return (
+    base
+      .split(/[._\-\s]+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((p) => p[0]?.toUpperCase() || '')
+      .join('') || '?'
+  );
+}
+
+function hasDirtySegmentEdit(): boolean {
+  if (!editingSegId || !snapshot) return false;
+  const ta = document.getElementById('active-seg-ta') as HTMLTextAreaElement | null;
+  const seg = snapshot.segments.find((s) => s.id === editingSegId);
+  if (!ta || !seg) return false;
+  return ta.value.trim() !== seg.text.trim();
+}
+
+function statusFallbackLabel(status: string): string {
+  if (status === 'queued') return 'I kö…';
+  if (status === 'processing') return 'Transkriberar…';
+  if (status === 'failed') return 'Misslyckades';
+  return status;
+}
+
+function renderSubBreadcrumbs(): string {
+  if (view === 'cases') return '';
+  if (view === 'case' && activeCaseDetail) {
+    return `
+      <nav class="sub-breadcrumbs" aria-label="Brödsmulor">
+        <button type="button" class="crumb-link" id="crumb-cases">Ärenden</button>
+        <span class="crumb-sep">›</span>
+        <span class="crumb-cur">${esc(activeCaseDetail.case.title)}</span>
+      </nav>`;
+  }
+  if (view === 'recording' && activeCaseDetail && snapshot) {
+    return `
+      <nav class="sub-breadcrumbs" aria-label="Brödsmulor">
+        <button type="button" class="crumb-link" id="crumb-cases">Ärenden</button>
+        <span class="crumb-sep">›</span>
+        <button type="button" class="crumb-link" id="crumb-case">${esc(activeCaseDetail.case.title)}</button>
+        <span class="crumb-sep">›</span>
+        <span class="crumb-cur">${esc(snapshot.recording.person || snapshot.recording.title)}</span>
+      </nav>`;
+  }
+  return '';
+}
+
 function renderTopbar(): string {
-  const crumbs: string[] = [];
-  if (view === 'cases') {
-    crumbs.push(`<span class="crumb-cur">Ärenden</span>`);
-  } else if (view === 'case' && activeCaseDetail) {
-    crumbs.push(`<button type="button" class="crumb-link" id="crumb-cases">Ärenden</button>`);
-    crumbs.push(`<span class="crumb-sep">›</span>`);
-    crumbs.push(`<span class="crumb-cur">${esc(activeCaseDetail.case.case_number || activeCaseDetail.case.title)}</span>`);
-  } else if (view === 'recording' && activeCaseDetail && snapshot) {
-    crumbs.push(`<button type="button" class="crumb-link" id="crumb-cases">Ärenden</button>`);
-    crumbs.push(`<span class="crumb-sep">›</span>`);
-    crumbs.push(`<button type="button" class="crumb-link" id="crumb-case">${esc(activeCaseDetail.case.case_number || activeCaseDetail.case.title)}</button>`);
-    crumbs.push(`<span class="crumb-sep">›</span>`);
-    crumbs.push(`<span class="crumb-cur">${esc(snapshot.recording.person || snapshot.recording.title)}</span>`);
+  const isStandaloneDev = APP_BASE === '';
+  const canManage = Boolean(auth.user?.can_manage_settings || auth.user?.role === 'admin');
+  const foynetTabs: Array<{ label: string; href: string; active?: boolean }> = [
+    { label: 'Bibliotek', href: '/publikationer' },
+    { label: 'Intern referensdata', href: '/referensdata' },
+    { label: 'Publik rättsdata', href: '/rattsdata' },
+    { label: 'Kunskapslager', href: '/kunskapslager' },
+    { label: 'Foyflow', href: '/foyflow' },
+    { label: 'Transkribering', href: appUrl('/'), active: true },
+  ];
+  if (canManage) {
+    foynetTabs.push({ label: 'Inställningar', href: '/installningar' });
   }
 
+  const navHtml = foynetTabs
+    .map((tab) => {
+      if (tab.active) {
+        return `<a href="${esc(tab.href)}" class="v2-nav-link active" id="nav-transcription-home" aria-current="page">${esc(tab.label)}</a>`;
+      }
+      const cls = isStandaloneDev ? 'v2-nav-link dev-disabled' : 'v2-nav-link';
+      return `<a href="${esc(tab.href)}" class="${cls}" data-foynet-nav="${esc(tab.href)}"${isStandaloneDev ? ' title="Länkar till Foynet V2 i produktion"' : ''}>${esc(tab.label)}</a>`;
+    })
+    .join('');
+
+  const curTheme = getThemeMode();
+  const roleKey = auth.user?.foynet_role || (auth.user?.role === 'admin' ? 'admin' : 'default');
+  const roleLabel = FOYNET_ROLE_LABELS[roleKey] || roleKey;
   const devSel =
     auth.dev_auth && auth.dev_users.length
-      ? `<select id="dev-user-sel" class="dev-select" aria-label="Testkonto">
-           ${auth.dev_users.map((u) => `<option value="${esc(u.id)}"${u.id === auth.user?.id ? ' selected' : ''}>${esc(u.display_name)}</option>`).join('')}
-         </select>`
-      : `<span style="font-size:13px;color:var(--muted)">${esc(auth.user?.display_name || '')}</span>`;
+      ? `<div style="padding:6px 8px">
+           <div class="theme-seg-label">Testkonto</div>
+           <select id="dev-user-sel" class="meny-select" aria-label="Testkonto">
+             ${auth.dev_users.map((u) => `<option value="${esc(u.id)}"${u.id === auth.user?.id ? ' selected' : ''}>${esc(u.display_name)}</option>`).join('')}
+           </select>
+         </div>
+         <div class="meny-sep"></div>`
+      : '';
+
+  const themeBtns: Array<{ id: ThemeMode; label: string }> = [
+    { id: 'light', label: 'Ljust' },
+    { id: 'dark', label: 'Mörkt' },
+    { id: 'system', label: 'System' },
+  ];
 
   return `
-    <header class="topbar">
+    <header class="topbar${view === 'recording' ? ' topbar-scroll' : ''}">
       <div class="topbar-inre">
-        <div class="topbar-vanster">
-          <button type="button" class="brand-knapp" id="btn-home-brand" aria-label="Ärenden">${FOYEN_SVG}</button>
-          <span class="crumb-sep">/</span>
-          <nav class="breadcrumbs" aria-label="Brödsmulor">${crumbs.join('')}</nav>
-        </div>
+        <a href="/" class="brand-link" data-foynet-nav="/" aria-label="Foynet, till start">
+          ${renderFoynetLogo()}
+          <span class="version-pill">v.2</span>
+        </a>
+        <nav class="v2-nav" aria-label="Huvudmeny">${navHtml}</nav>
         <div class="topbar-hoger">
-          ${devSel}
-          <button type="button" class="btn-ghost" id="btn-logout">Logga ut</button>
+          <details class="meny" id="account-menu">
+            <summary class="avatar-trigger" aria-label="Kontomeny">${esc(userInitials(auth.user))}</summary>
+            <div class="meny-panel account-panel" role="menu">
+              <div class="account-header">
+                <div class="account-name">${esc(auth.user?.display_name || '')}</div>
+                <div class="account-email">${esc(auth.user?.email || '')}</div>
+                <div class="account-role">${esc(roleLabel)}</div>
+              </div>
+              <div class="theme-seg-wrap">
+                <div class="theme-seg-label">Utseende</div>
+                <div class="theme-seg" role="group" aria-label="Färgtema">
+                  ${themeBtns
+                    .map(
+                      (b) =>
+                        `<button type="button" class="theme-seg-btn${curTheme === b.id ? ' active' : ''}" data-set-theme="${b.id}" aria-pressed="${curTheme === b.id}">${b.label}</button>`,
+                    )
+                    .join('')}
+                </div>
+              </div>
+              <div class="meny-sep"></div>
+              ${devSel}
+              <button type="button" class="meny-rad" id="btn-logout" role="menuitem">Logga ut</button>
+            </div>
+          </details>
         </div>
       </div>
     </header>`;
@@ -666,8 +772,12 @@ function renderLogin(): void {
   appEl.innerHTML = `
     <div class="login-skarm">
       <div class="login-kort">
-        ${FOYEN_SVG}
+        <div class="login-logo-wrap">
+          ${renderFoynetLogo()}
+          <span class="version-pill">v.2</span>
+        </div>
         <h1>Transkribering</h1>
+        <p class="login-sub">Logga in med ditt Foyen-konto för att hantera förhör och transkript.</p>
         ${notice ? `<div class="notice-bar ${notice.kind === 'conflict' ? 'conflict' : ''}"><span>${esc(notice.text)}</span></div>` : ''}
         <a href="${appUrl('/api/auth/login')}" class="btn-primary" style="width:100%;justify-content:center">Logga in med Foyen-konto</a>
         ${devList}
@@ -775,8 +885,15 @@ function renderCaseScreen(): string {
     const rows = activeCaseDetail.recordings
       .map((r) => {
         const isReady = r.status === 'ready';
-        const pillCls = r.review_state === 'reviewed' ? ' reviewed' : r.review_state === 'unreviewed' && isReady ? ' attention' : '';
-        const pillText = isReady ? reviewLabelShort(r.review_state) : r.progress_label || r.status;
+        const pillCls =
+          r.review_state === 'reviewed'
+            ? ' reviewed'
+            : r.status === 'failed'
+              ? ' failed'
+              : r.review_state === 'in_progress' && isReady
+                ? ' attention'
+                : '';
+        const pillText = isReady ? reviewLabelShort(r.review_state) : r.progress_label || statusFallbackLabel(r.status);
         const sizeStr = fmtBytes(r.file_size_bytes);
         const sub = isReady
           ? [fmtHms(r.duration_ms), sizeStr, `v${r.rev}`].filter(Boolean).join(' · ')
@@ -799,6 +916,7 @@ function renderCaseScreen(): string {
 
   return `
     <main class="page-body">
+      ${renderSubBreadcrumbs()}
       <div class="page-header">
         <div class="page-header-left">
           <div class="title-row">
@@ -1035,7 +1153,7 @@ function renderRecordingScreen(): string {
       )
       .join('') +
     (unknownCount > 0
-      ? `<button type="button" class="talar-chip${filterSpeakerId === '__okand__' ? ' aktiv' : ''}"><span class="prick okand"></span><span>Okänd</span></button>`
+      ? `<button type="button" class="talar-chip${filterSpeakerId === '__okand__' ? ' aktiv' : ''}" data-chip-spk="__okand__"><span class="prick okand"></span><span>Okänd</span></button>`
       : '');
 
   const segById = new Map(snapshot.segments.map((s) => [s.id, s]));
@@ -1131,9 +1249,9 @@ function renderRecordingScreen(): string {
 
   return `
     <main class="page-body">
+      ${renderSubBreadcrumbs()}
       <div class="page-header">
         <div class="page-header-left">
-          <div class="context-line">${esc(contextLine)}</div>
           <div class="title-row">
             <button type="button" class="back-btn" id="btn-back-case" aria-label="Tillbaka till ärendet">←</button>
             <h1 class="page-title">${esc(rec.title)}</h1>
@@ -1141,7 +1259,7 @@ function renderRecordingScreen(): string {
           <div class="page-meta tabular">
             <span class="status-pill${statusPillCls}">${esc(statusPillText)}</span>
             <span>${esc(fmtHms(rec.duration_ms))}</span>
-            <span id="live-status"><span class="live-dot ${sseStatus === 'reconnecting' ? 'reconnecting' : ''}"></span> ${sseStatus === 'connected' ? `Live · v${rec.rev}` : 'Återansluter…'}</span>
+            ${sseStatus === 'reconnecting' ? `<span id="live-status"><span class="live-dot reconnecting"></span> Återansluter…</span>` : `<span id="live-status" hidden></span>`}
             ${rs.state === 'in_progress' && rs.reviewed_until_ms !== null ? `<button type="button" class="btn-ghost" id="btn-jump-bookmark" style="padding:1px 6px;font-size:12.5px">Hoppa till bokmärke</button>` : ''}
           </div>
         </div>
@@ -1162,7 +1280,7 @@ function renderRecordingScreen(): string {
               ${canEdit ? `<button type="button" class="meny-rad" id="btn-set-bookmark">Sätt granskningsbokmärke här</button>` : ''}
               <div style="padding:6px 10px">
                 <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px">Auto-backning</div>
-                <select id="sel-autoback" style="width:100%;border:1px solid var(--border);border-radius:6px;padding:4px 6px;font-size:12.5px">
+                <select id="sel-autoback" class="meny-select">
                   ${[0, 1, 1.5, 2].map((s) => `<option value="${s}"${autoBackSec === s ? ' selected' : ''}>${s === 0 ? 'Av' : `${s} s`}</option>`).join('')}
                 </select>
               </div>
@@ -1170,7 +1288,7 @@ function renderRecordingScreen(): string {
                 canEdit
                   ? `<div style="padding:4px 10px 6px">
                        <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px">Status</div>
-                       <select id="sel-review-state" style="width:100%;border:1px solid var(--border);border-radius:6px;padding:4px 6px;font-size:12.5px">
+                       <select id="sel-review-state" class="meny-select">
                          <option value="unreviewed"${rs.state === 'unreviewed' ? ' selected' : ''}>Ogranskad</option>
                          <option value="in_progress"${rs.state === 'in_progress' ? ' selected' : ''}>Under granskning</option>
                          <option value="reviewed"${rs.state === 'reviewed' ? ' selected' : ''}>Korrekturläst</option>
@@ -1180,7 +1298,7 @@ function renderRecordingScreen(): string {
                      <button type="button" class="meny-rad" id="btn-redig-rec">Redigera uppgifter</button>`
                   : ''
               }
-              ${isOwner ? `<button type="button" class="meny-rad" id="btn-arkiv-rec" style="color:var(--danger)">Arkivera inspelning</button>` : ''}
+              ${isOwner ? `<button type="button" class="meny-rad danger" id="btn-arkiv-rec">Arkivera inspelning</button>` : ''}
             </div>
           </details>
         </div>
@@ -1263,7 +1381,53 @@ function render(): void {
 
 // ---------------- Event-bindningar ----------------
 function bindGlobalScreenEvents(): void {
-  document.getElementById('btn-home-brand')?.addEventListener('click', goCases);
+  document.getElementById('nav-transcription-home')?.addEventListener('click', (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault();
+    if (uploadProgress) {
+      if (!confirm('En filuppladdning pågår. Vill du avbryta och gå till ärendelistan?')) return;
+    } else if (hasDirtySegmentEdit()) {
+      if (!confirm('Du har osparade ändringar i texten. Vill du lämna utan att spara?')) return;
+    }
+    void goCases();
+  });
+
+  document.querySelectorAll<HTMLAnchorElement>('[data-foynet-nav]').forEach((a) => {
+    a.addEventListener('click', (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+      if (APP_BASE === '') {
+        e.preventDefault();
+        notice = { text: `Navigering till ${a.dataset.foynetNav} fungerar när portalen körs på foynet.se.`, kind: 'info' };
+        render();
+        return;
+      }
+      if (uploadProgress) {
+        if (!confirm('En filuppladdning pågår och avbryts om du lämnar sidan. Vill du fortsätta?')) {
+          e.preventDefault();
+          return;
+        }
+      } else if (hasDirtySegmentEdit()) {
+        if (!confirm('Du har osparade ändringar i texten. Vill du lämna utan att spara?')) {
+          e.preventDefault();
+          return;
+        }
+      }
+      stopRecordingSession();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-set-theme]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.setTheme as ThemeMode;
+      setThemeMode(mode);
+      document.querySelectorAll<HTMLButtonElement>('[data-set-theme]').forEach((b) => {
+        const active = b.dataset.setTheme === mode;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', String(active));
+      });
+    });
+  });
+
   document.getElementById('crumb-cases')?.addEventListener('click', goCases);
   document.getElementById('btn-back-cases')?.addEventListener('click', goCases);
   document.getElementById('crumb-case')?.addEventListener('click', () => {
@@ -1291,6 +1455,9 @@ function bindGlobalScreenEvents(): void {
     stopRecordingSession();
     try {
       sessionStorage.clear();
+      if (!auth.dev_auth) {
+        localStorage.removeItem('foynetv2_authToken');
+      }
     } catch {
       /* ignore */
     }
@@ -1555,26 +1722,12 @@ function bindRecordingEvents(): void {
     b.addEventListener('click', () => jumpTo(Number(b.dataset.jumpMs) / 1000));
   });
 
-  // Talare-chips
+  // Talare-chips (direkt filtrering utan fördröjning; talarbyte görs via klick på talarnamnet i texten)
   document.querySelectorAll<HTMLButtonElement>('[data-chip-spk]').forEach((b) => {
     const sid = b.dataset.chipSpk!;
     b.addEventListener('click', () => {
-      if (chipClickTimer !== null) window.clearTimeout(chipClickTimer);
-      chipClickTimer = window.setTimeout(() => {
-        chipClickTimer = null;
-        filterSpeakerId = filterSpeakerId === sid ? '' : sid;
-        render();
-      }, 220);
-    });
-    b.addEventListener('dblclick', (e) => {
-      if (chipClickTimer !== null) {
-        window.clearTimeout(chipClickTimer);
-        chipClickTimer = null;
-      }
-      e.preventDefault();
-      if (sid === '__okand__' || !snapshot || snapshot.my_role === 'viewer') return;
-      const segs = snapshot.segments.filter((s) => s.speaker_id === sid);
-      if (segs.length) openSpeakerPopover(b, sid, segs.map((s) => s.id), segs[0].start_ms, segs[0].end_ms, true);
+      filterSpeakerId = filterSpeakerId === sid ? '' : sid;
+      render();
     });
   });
 
@@ -1680,6 +1833,11 @@ function bindTranscriptEvents(): void {
       activeTa.addEventListener('keydown', (e) => {
         if (e.ctrlKey && e.altKey) return;
         if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelEditSegment();
+          return;
+        }
+        if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key === 'Enter') {
           e.preventDefault();
           void saveAndClose();
           return;
@@ -1924,8 +2082,10 @@ document.addEventListener('click', (e) => {
 // Svensksäkra kortkommandon
 document.addEventListener('keydown', (e) => {
   if (e.ctrlKey && e.altKey) return;
-  const tag = (e.target as HTMLElement | null)?.tagName || '';
+  const el = e.target as HTMLElement | null;
+  const tag = el?.tagName || '';
   const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  const inInteractiveUi = Boolean(el?.closest('button, a, summary, header, dialog, [role="menu"], [role="menuitem"], [role="dialog"]'));
 
   if (e.key === 'Escape') {
     const pop = document.getElementById('speaker-popover');
@@ -1936,6 +2096,11 @@ document.addEventListener('keydown', (e) => {
     if (showHistoryDrawer) {
       showHistoryDrawer = false;
       renderHistoryDrawer();
+      return;
+    }
+    const openMenu = document.querySelector<HTMLDetailsElement>('details.meny[open]');
+    if (openMenu) {
+      openMenu.open = false;
       return;
     }
   }
@@ -1955,7 +2120,7 @@ document.addEventListener('keydown', (e) => {
     }
     return;
   }
-  if (!snapshot?.recording.has_audio) return;
+  if (inInteractiveUi || !snapshot?.recording.has_audio) return;
 
   if (e.code === 'Space' && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault();
@@ -1968,6 +2133,31 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     playStopAtSec = null;
     audio.currentTime = Math.min(audio.duration || 1e9, audio.currentTime + (e.shiftKey ? 10 : 3));
+  }
+});
+
+// Skydda pågående filuppladdning eller osparad textredigering vid navigering
+window.addEventListener('beforeunload', (e) => {
+  if (uploadProgress !== null || hasDirtySegmentEdit()) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+// Släpp aktivt redigeringslås på servern när fliken lämnas
+window.addEventListener('pagehide', () => {
+  if (!editingSegId || !activeRecordingId) return;
+  const tok = getCsrfToken();
+  if (!tok) return;
+  try {
+    void fetch(appUrl(`/api/recordings/${encodeURIComponent(activeRecordingId)}/leases/${encodeURIComponent(editingSegId)}`), {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: { 'X-CSRF-Token': tok },
+      keepalive: true,
+    });
+  } catch {
+    /* ignore */
   }
 });
 
@@ -2297,13 +2487,13 @@ function openAccessModal(): void {
     ${
       isOwner && addableUsers.length
         ? `<div style="display:flex;gap:6px;margin-bottom:22px">
-             <select id="am-email" style="flex:1;border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:13px">${addOptions}</select>
-             <select id="am-role" style="border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:13px">
+             <select id="am-email" class="kv-select" style="flex:1">${addOptions}</select>
+             <select id="am-role" class="kv-select">
                <option value="editor">Redigerare</option>
                <option value="viewer">Läsare</option>
                <option value="owner">Ägare</option>
              </select>
-             <button type="button" class="btn-primary" id="am-add" style="padding:6px 12px;font-size:13px" disabled>Lägg till</button>
+             <button type="button" class="btn-primary" id="am-add" style="height:34px;padding:0 12px;font-size:13px" disabled>Lägg till</button>
            </div>`
         : ''
     }
@@ -2315,9 +2505,9 @@ function openAccessModal(): void {
            ${
              deniableUsers.length
                ? `<div style="display:flex;gap:6px">
-                    <select id="ad-email" style="flex:1;border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:13px">${denyOptions}</select>
-                    <input id="ad-reason" type="text" placeholder="Skäl (valfritt)" style="width:130px;border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:13px" />
-                    <button type="button" class="btn-danger-outline" id="ad-add" style="padding:6px 11px;font-size:13px" disabled>Spärra</button>
+                    <select id="ad-email" class="kv-select" style="flex:1">${denyOptions}</select>
+                    <input id="ad-reason" class="kv-input" type="text" placeholder="Skäl (valfritt)" style="width:130px" />
+                    <button type="button" class="btn-danger-outline" id="ad-add" style="height:34px;padding:0 11px;font-size:13px" disabled>Spärra</button>
                   </div>`
                : ''
            }`
@@ -2373,5 +2563,14 @@ function openAccessModal(): void {
   });
   dlg.showModal();
 }
+
+initThemeSync(() => {
+  const mode = getThemeMode();
+  document.querySelectorAll<HTMLButtonElement>('[data-set-theme]').forEach((b) => {
+    const active = b.dataset.setTheme === mode;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', String(active));
+  });
+});
 
 void bootstrap();
