@@ -259,7 +259,7 @@ def _get_diarizer(diar_dir: Path) -> Any | None:
     import sherpa_onnx
 
     onnx_threads = int(os.environ.get("TP_DIAR_THREADS", str(max(1, min(12, os.cpu_count() or 4)))))
-    default_thr = "0.78" if emb_model.name == titanet.name else "0.75"
+    default_thr = "0.83" if emb_model.name == titanet.name else "0.75"
     diar_threshold = float(os.environ.get("TP_DIAR_THRESHOLD", default_thr))
     log.info("Laddar diarisering (%s, threshold=%.2f, threads=%d)", emb_model.name, diar_threshold, onnx_threads)
     cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
@@ -361,9 +361,7 @@ def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: d
         duration_ms = _make_playback_m4a(orig_path, playback_path)
         duration_s = max(1.0, duration_ms / 1000.0)
 
-        # 2. Kör KBLab/kb-whisper-large (100 % ordagrann)
-        from faster_whisper import BatchedInferencePipeline
-
+        # 2. Kör KBLab/kb-whisper-large direkt (100 % ordagrann, exakta ordtidsstämplar utan Batched VAD-glidning)
         model_dir = os.environ.get("TP_WHISPER_MODEL_DIR", "").strip()
         model_id = os.environ.get("TP_WHISPER_MODEL", "KBLab/kb-whisper-large").strip()
         device = os.environ.get("TP_WHISPER_DEVICE", "auto").strip()
@@ -385,19 +383,15 @@ def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: d
             kw: dict[str, Any] = {
                 "language": lang if lang != "auto" else None,
                 "beam_size": 5,
-                "vad_filter": True,
-                "vad_parameters": {"min_silence_duration_ms": 500, "speech_pad_ms": 300},
+                "vad_filter": False,
                 "word_timestamps": True,
                 "condition_on_previous_text": False,
+                "no_speech_threshold": 0.6,
+                "hallucination_silence_threshold": 2.0,
             }
             if initial_prompt:
                 kw["initial_prompt"] = initial_prompt
-            if actual_dev in ("mps", "cuda"):
-                pipe = BatchedInferencePipeline(model=model)
-                bkw = {k: v for k, v in kw.items() if k != "condition_on_previous_text"}
-                segs_iter, _ = pipe.transcribe(audio, batch_size=16, **bkw)
-            else:
-                segs_iter, _ = model.transcribe(audio, **kw)
+            segs_iter, _ = model.transcribe(audio, **kw)
 
             raw_segments: list[dict[str, Any]] = []
             last_ping = time.time()

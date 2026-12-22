@@ -32,7 +32,7 @@ services:
       TP_WHISPER_DEVICE: cuda
       TP_COMPUTE_TYPE: float16
       TP_DIAR_THREADS: "12"
-      TP_DIAR_THRESHOLD: "0.78"
+      TP_DIAR_THRESHOLD: "0.83"
 
 networks:
   foynet-web:
