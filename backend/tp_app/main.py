@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .access import AccessDeniedError, check_case_access, check_recording_access
-from .ai_enrich import enrich_transcript_with_local_ai
+from .ai_enrich import enrich_transcript_with_local_ai, identify_speakers_with_local_ai
 from .audit import log_security_event
 from .auth import (
     DEV_USERS,
@@ -1032,7 +1032,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if job["status"] != "running" or (body.worker_id and job["worker_id"] and job["worker_id"] != body.worker_id):
                 raise HTTPException(status_code=409, detail="Jobbet är inte aktivt eller tillhör en annan worker.")
             rec_id = job["recording_id"]
-            rec = cur.fetchone("SELECT title, rev, source_sha256 FROM recordings WHERE id = %s", (rec_id,))
+            rec = cur.fetchone("SELECT title, person, role, original_filename, rev, source_sha256 FROM recordings WHERE id = %s", (rec_id,))
             assert rec is not None
             if int(rec["rev"]) != 0:
                 raise HTTPException(status_code=409, detail="Transkriptet har redan manuella redigeringar (rev > 0) och kan inte skrivas över.")
@@ -1060,14 +1060,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cur.execute("DELETE FROM speakers WHERE recording_id = %s", (rec_id,))
 
             spk_id_map: dict[str, str] = {}
+            inserted_speakers: list[dict[str, Any]] = []
             for idx, sp in enumerate(body.speakers):
                 new_sid = new_uuid7()
                 orig_key = str(sp.get("id") or f"spk-{idx}")
                 spk_id_map[orig_key] = new_sid
+                sp_name = str(sp.get("name") or f"Talare {idx + 1}")
+                sp_role = str(sp.get("role") or "")
                 cur.execute(
                     "INSERT INTO speakers (id, recording_id, name, role, color_idx, source) VALUES (%s, %s, %s, %s, %s, %s)",
-                    (new_sid, rec_id, str(sp.get("name") or f"Talare {idx + 1}"), str(sp.get("role") or ""), int(sp.get("color_idx", idx % 8)), str(sp.get("source") or "diarization")),
+                    (new_sid, rec_id, sp_name, sp_role, int(sp.get("color_idx", idx % 8)), str(sp.get("source") or "diarization")),
                 )
+                inserted_speakers.append({"id": new_sid, "name": sp_name, "role": sp_role})
 
             keys = initial_keys(len(cleaned_input))
             inserted_segs: list[dict[str, Any]] = []
@@ -1089,34 +1093,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """
                 UPDATE recordings
                 SET playback_relpath = %s, duration_ms = %s, model = %s, engine = %s,
-                    qc_json = %s, status = 'ready', progress_pct = 100, progress_label = 'Klar', error_message = '', updated_at = %s
+                    qc_json = %s, progress_pct = 95, progress_label = 'Identifierar talarnamn lokalt…', updated_at = %s
                 WHERE id = %s
                 """,
                 (body.playback_relpath, body.duration_ms, body.model, body.engine, json.dumps(qc, ensure_ascii=False), now, rec_id),
             )
-            cur.execute("UPDATE transcription_jobs SET status = 'completed', stage = 'ready', updated_at = %s WHERE id = %s", (now, job_id))
+
+        # Identifiera säkra talarnamn lokalt mot Foyens egen vLLM innan status sätts till ready (~2–4 s, icke-fatalt)
+        identified_count = 0
+        if cfg.local_ai_base_url and cfg.local_ai_token and inserted_speakers and inserted_segs:
+            broker.publish_recording_event(rec_id, "job_status", {"status": "diarizing", "progress_pct": 95, "progress_label": "Identifierar talarnamn lokalt…"})
+            identified = await identify_speakers_with_local_ai(
+                cfg,
+                title=str(rec["title"] or ""),
+                person=str(rec.get("person") or ""),
+                role=str(rec.get("role") or ""),
+                original_filename=str(rec.get("original_filename") or ""),
+                speakers=inserted_speakers,
+                segments=inserted_segs,
+            )
+            if identified:
+                with db.transaction(write=True) as cur_sp:
+                    for item in identified:
+                        cur_sp.execute(
+                            """
+                            UPDATE speakers
+                            SET name = %s, role = %s, source = 'local_ai'
+                            WHERE id = %s AND recording_id = %s AND source = 'diarization' AND speaker_rev = 1
+                            """,
+                            (item["name"], item["role"], item["id"], rec_id),
+                        )
+                identified_count = len(identified)
+
+        done_now = utcnow_iso()
+        with db.transaction(write=True) as cur_done:
+            cur_done.execute(
+                "UPDATE recordings SET status = 'ready', progress_pct = 100, progress_label = 'Klar', error_message = '', updated_at = %s WHERE id = %s",
+                (done_now, rec_id),
+            )
+            cur_done.execute("UPDATE transcription_jobs SET status = 'completed', stage = 'ready', updated_at = %s WHERE id = %s", (done_now, job_id))
 
         broker.publish_recording_event(rec_id, "job_status", {"status": "ready", "progress_pct": 100, "progress_label": "Klar"})
 
-        # Icke-blockerande lokal AI-berikning i bakgrunden (sammanfattning + rena felhörningsförslag)
+        # Icke-blockerande korrekturförslag i bakgrunden (endast egennamn/facktermer, ändrar aldrig brödtexten)
         if cfg.local_ai_base_url and cfg.local_ai_token and inserted_segs:
             valid_ids = {s["id"] for s in inserted_segs}
 
             async def _bg_enrich():
                 try:
-                    summary, sugs = await enrich_transcript_with_local_ai(cfg, title=rec["title"], segments=inserted_segs)
-                    if not summary and not sugs:
+                    _, sugs = await enrich_transcript_with_local_ai(cfg, title=rec["title"], segments=inserted_segs)
+                    if not sugs:
                         return
                     with db.transaction(write=True) as cur2:
-                        if summary:
-                            cur2.execute("UPDATE recordings SET summary = %s, updated_at = %s WHERE id = %s", (summary, utcnow_iso(), rec_id))
                         for sg in sugs:
                             sid_val = sg["segment_id"] if sg.get("segment_id") in valid_ids else None
                             cur2.execute(
                                 "INSERT INTO suggestions (id, recording_id, segment_id, find_text, replace_text, reason) VALUES (%s, %s, %s, %s, %s, %s)",
                                 (new_uuid7(), rec_id, sid_val, sg["find"], sg["replace"], sg["reason"]),
                             )
-                    broker.publish_recording_event(rec_id, "suggestions_ready", {"summary": summary, "suggestion_count": len(sugs)})
+                    broker.publish_recording_event(rec_id, "suggestions_ready", {"summary": "", "suggestion_count": len(sugs)})
                 except Exception:
                     log.exception("Bakgrundsberikning (Local AI) misslyckades för inspelning %s", rec_id)
 
@@ -1124,7 +1159,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.bg_tasks.add(task)
             task.add_done_callback(app.state.bg_tasks.discard)
 
-        return {"ok": True, "segment_count": len(inserted_segs), "qc": qc}
+        return {"ok": True, "segment_count": len(inserted_segs), "speakers_identified": identified_count, "qc": qc}
 
     @app.post("/internal/jobs/{job_id}/fail")
     def internal_job_fail(job_id: str, body: WorkerFailReq, request: Request):

@@ -13,7 +13,7 @@ def _is_internal_ai_url(url: str) -> bool:
     host = (parsed.hostname or "").lower()
     if not host:
         return False
-    if host in ("localhost", "host.docker.internal", "local-ai-gateway", "foyen-local-ai"):
+    if host in ("localhost", "host.docker.internal", "local-ai-gateway", "foyen-local-ai", "foyflow-local-ai-proxy"):
         return True
     if host.endswith((".internal", ".local", ".lan", ".foynet.internal")):
         return True

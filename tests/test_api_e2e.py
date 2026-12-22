@@ -257,3 +257,102 @@ def test_cancel_transcription_stops_worker_and_allows_retry(tmp_path: Path):
         # Kan startas om igen
         r_retry = client.post(f"/api/recordings/{rec_id}/retry", headers=hdrs)
         assert r_retry.status_code == 200
+
+
+def test_local_ai_speaker_identification_filters_low_confidence_and_duplicates(tmp_path: Path, monkeypatch):
+    import asyncio
+    import json
+    import httpx
+    from tp_app.ai_enrich import identify_speakers_with_local_ai
+    from tp_app.config import Settings
+
+    fake_payload = {
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "speakers": [
+                                {"id": "s1", "name": "Ordförande", "role": "Ordförande", "confidence": "high", "evidence": "Vi sätter igång en inspelning"},
+                                {"id": "s2", "name": "Advokat Jean-Louis", "role": "Ombud", "confidence": "high", "evidence": "Lämnar ordet till advokat Jean-Louis"},
+                                {"id": "s3", "name": "Anna Test", "role": "Vittne", "confidence": "high", "evidence": "Filnamn + svarar på frågor"},
+                                {"id": "s4", "name": "Kanske Kalle", "role": "", "confidence": "low", "evidence": "Osäker"},
+                                {"id": "s5", "name": "Ordförande", "role": "", "confidence": "high", "evidence": "Dubblett ska ignoreras"},
+                                {"id": "fake-id", "name": "Okänd", "role": "", "confidence": "high", "evidence": "Ogiltigt id"},
+                            ]
+                        }
+                    )
+                }
+            }
+        ]
+    }
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return fake_payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+
+    cfg = Settings(
+        env="test",
+        base_url="https://www.foynet.se/transkribering",
+        database_url=f"sqlite:///{tmp_path / 'id.db'}",
+        storage_dir=tmp_path / "storage",
+        session_secret="a" * 40,
+        worker_token="b" * 40,
+        dev_auth=False,
+        entra_tenant_id="",
+        entra_client_id="",
+        entra_client_secret="",
+        entra_allowed_group_id="",
+        use_x_accel_redirect=False,
+        x_accel_prefix="/internal-audio",
+        local_ai_base_url="http://foyflow-local-ai-proxy:8080/local-ai/v1",
+        local_ai_token="local-secret-token",
+        local_ai_model="foyen-local-ai",
+        max_upload_bytes=1024 * 1024,
+        cookie_secure=True,
+        seed_demo_on_startup=False,
+    )
+    speakers = [
+        {"id": "s1", "name": "Talare 1", "role": ""},
+        {"id": "s2", "name": "Talare 2", "role": ""},
+        {"id": "s3", "name": "Talare 3", "role": ""},
+        {"id": "s4", "name": "Talare 4", "role": ""},
+        {"id": "s5", "name": "Talare 5", "role": ""},
+    ]
+    segments = [
+        {"id": "seg1", "start_ms": 1000, "end_ms": 5000, "speaker_id": "s1", "text": "Vi sätter igång en inspelning. Lämnar ordet till advokat Jean-Louis."},
+        {"id": "seg2", "start_ms": 6000, "end_ms": 12000, "speaker_id": "s2", "text": "Tack. Kan du berätta kort om din roll?"},
+        {"id": "seg3", "start_ms": 13000, "end_ms": 20000, "speaker_id": "s3", "text": "Ja, jag är vittne i det här målet."},
+    ]
+    res = asyncio.run(
+        identify_speakers_with_local_ai(
+            cfg,
+            title="Anna Test – Vittne",
+            person="Anna Test",
+            role="Vittne",
+            original_filename="TR_Anna-Test_Vittne.webm",
+            speakers=speakers,
+            segments=segments,
+        )
+    )
+    assert [r["id"] for r in res] == ["s1", "s2", "s3"]
+    assert res[0]["name"] == "Ordförande"
+    assert res[1]["name"] == "Advokat Jean-Louis"
+    assert res[2]["name"] == "Anna Test"
