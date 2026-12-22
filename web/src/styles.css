@@ -330,7 +330,25 @@ button:disabled { opacity: 0.4; cursor: default; }
 .c0 { background: #173f35; } .c1 { background: #2563eb; } .c2 { background: #7c3aed; } .c3 { background: #b45309; }
 .c4 { background: #0e7490; } .c5 { background: #be185d; } .c6 { background: #4d7c0f; } .c7 { background: #475569; } .okand { background: #94a3b8; }
 
-.search-wrap { display: inline-flex; align-items: center; gap: 6px; }
+.search-wrap { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.undo-redo-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 6px;
+  margin-right: 2px;
+  border-right: 1px solid var(--border);
+}
+.undo-btn { padding: 4px 8px; font-size: 12.5px; }
+.merge-target {
+  background: var(--primary-soft);
+  outline: 1.5px dashed var(--primary);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.merge-target-row {
+  background: var(--primary-soft);
+}
 .search-input {
   border: 1px solid var(--border);
   border-radius: 7px;

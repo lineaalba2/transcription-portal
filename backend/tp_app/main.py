@@ -672,7 +672,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user, _ = _require_auth(request)
         with db.transaction(write=True) as cur:
             rec, dec = check_recording_access(cur, recording_id=recording_id, user=user, min_role="viewer")
-            snap = fetch_recording_snapshot(cur, recording_id)
+            snap = fetch_recording_snapshot(cur, recording_id, user_id=user["id"])
             snap["my_role"] = dec.role
             log_security_event(cur, action="recording_viewed", actor_id=user["id"], actor_name=user["display_name"], case_id=rec["case_id"], recording_id=recording_id)
         return snap
@@ -919,7 +919,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rec, _ = check_recording_access(cur, recording_id=recording_id, user=user, min_role="editor")
             case_info = cur.fetchone("SELECT * FROM cases WHERE id = %s", (rec["case_id"],))
             assert case_info is not None
-            snap = fetch_recording_snapshot(cur, recording_id)
+            snap = fetch_recording_snapshot(cur, recording_id, user_id=user["id"])
             log_security_event(
                 cur,
                 action="recording_exported",

@@ -163,7 +163,53 @@ def _serialize_speaker(sp: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def fetch_recording_snapshot(cur: CursorWrapper, recording_id: str) -> dict[str, Any]:
+def _effective_op(ev: dict[str, Any]) -> str:
+    op = str(ev.get("op_type") or "")
+    if op in ("undo", "redo"):
+        try:
+            bef = json.loads(ev["before_json"]) if isinstance(ev.get("before_json"), str) else (ev.get("before") or {})
+        except Exception:
+            bef = {}
+        inner = bef.get("undone_op") if op == "undo" else bef.get("redone_op")
+        if inner:
+            return str(inner)
+    return op
+
+
+def compute_user_undo_redo_stacks(
+    cur: CursorWrapper, recording_id: str, actor_id: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Beräknar användarens aktuella Ångra- och Gör om-stackar ur append-only transcript_events."""
+    rows = cur.fetchall(
+        """
+        SELECT id, rev, op_type, undoes_event_id, before_json, after_json, created_at
+        FROM transcript_events
+        WHERE recording_id = %s AND actor_id = %s
+        ORDER BY rev ASC
+        """,
+        (recording_id, actor_id),
+    )
+    undo_stack: list[dict[str, Any]] = []
+    redo_stack: list[dict[str, Any]] = []
+    for r in rows:
+        op = r["op_type"]
+        if op == "undo":
+            uid = r["undoes_event_id"]
+            if uid:
+                undo_stack = [e for e in undo_stack if e["id"] != uid]
+            redo_stack.append(r)
+        elif op == "redo":
+            uid = r["undoes_event_id"]
+            if uid:
+                redo_stack = [e for e in redo_stack if e["id"] != uid]
+            undo_stack.append(r)
+        else:
+            undo_stack.append(r)
+            redo_stack.clear()
+    return undo_stack, redo_stack
+
+
+def fetch_recording_snapshot(cur: CursorWrapper, recording_id: str, user_id: str | None = None) -> dict[str, Any]:
     rec = cur.fetchone("SELECT * FROM recordings WHERE id = %s", (recording_id,))
     if not rec:
         raise HTTPException(status_code=404, detail="Inspelningen hittades inte.")
@@ -186,6 +232,24 @@ def fetch_recording_snapshot(cur: CursorWrapper, recording_id: str) -> dict[str,
         (recording_id,),
     )
     leases = _active_leases(cur, recording_id)
+    undo_redo = {
+        "can_undo": False,
+        "can_redo": False,
+        "undo_count": 0,
+        "redo_count": 0,
+        "next_undo_op": None,
+        "next_redo_op": None,
+    }
+    if user_id:
+        u_stack, r_stack = compute_user_undo_redo_stacks(cur, recording_id, user_id)
+        undo_redo = {
+            "can_undo": len(u_stack) > 0,
+            "can_redo": len(r_stack) > 0,
+            "undo_count": len(u_stack),
+            "redo_count": len(r_stack),
+            "next_undo_op": _effective_op(u_stack[-1]) if u_stack else None,
+            "next_redo_op": _effective_op(r_stack[-1]) if r_stack else None,
+        }
     return {
         "recording": {
             "id": rec["id"],
@@ -229,6 +293,7 @@ def fetch_recording_snapshot(cur: CursorWrapper, recording_id: str) -> dict[str,
             for sg in suggestions
         ],
         "leases": list(leases.values()),
+        "undo_redo": undo_redo,
     }
 
 
@@ -513,6 +578,11 @@ def apply_operation(
         if not cnt_row or int(cnt_row["c"]) <= 1:
             raise HTTPException(status_code=400, detail="Det sista återstående segmentet kan inte tas bort.")
         new_rev_s = int(seg["seg_rev"]) + 1
+        staled_rows = cur.fetchall(
+            "SELECT id FROM suggestions WHERE recording_id = %s AND segment_id = %s AND status = 'pending'",
+            (recording_id, seg_id),
+        )
+        staled_ids = [r["id"] for r in staled_rows]
         cur.execute(
             "UPDATE segments SET deleted_at = %s, seg_rev = %s WHERE id = %s",
             (now, new_rev_s, seg_id),
@@ -528,7 +598,7 @@ def apply_operation(
             user=user,
             op_type="delete_segment",
             affected_segment_ids=[seg_id],
-            before_obj={"segment": _serialize_segment(seg)},
+            before_obj={"segment": _serialize_segment(seg), "staled_suggestions": staled_ids},
             after_obj={"deleted_segment_id": seg_id, "post_seg_rev": new_rev_s},
         )
 
@@ -703,6 +773,7 @@ def apply_operation(
                 "before_text": s["text"],
                 "before_edited": bool(s["edited"]),
                 "after_text": new_txt,
+                "after_edited": bool(edited),
                 "post_seg_rev": new_srev,
             })
             u = cur.fetchone("SELECT * FROM segments WHERE id = %s", (s["id"],))
@@ -842,6 +913,8 @@ def apply_operation(
                 "segment_id": seg["id"],
                 "before_text": before_txt,
                 "before_edited": before_edited,
+                "after_text": new_txt,
+                "after_edited": True,
                 "post_seg_rev": new_srev,
             })
         if not accepted_sugs:
@@ -913,7 +986,97 @@ def apply_operation(
             target_event_id=str(target_id) if target_id else None,
         )
 
+    if op_type == "redo":
+        target_id = payload.get("event_id")
+        return _apply_compensating_redo(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            target_event_id=str(target_id) if target_id else None,
+        )
+
     raise HTTPException(status_code=400, detail=f"Okänd operation: {op_type}")
+
+
+def _event_touches_speaker(ev: dict[str, Any], speaker_ids: set[str]) -> bool:
+    if not speaker_ids:
+        return False
+    op = ev["op_type"]
+    if op not in ("rename_speaker", "add_speaker", "merge_speakers", "undo", "redo"):
+        return False
+    try:
+        bef = json.loads(ev["before_json"]) if isinstance(ev.get("before_json"), str) else (ev.get("before") or {})
+        aft = json.loads(ev["after_json"]) if isinstance(ev.get("after_json"), str) else (ev.get("after") or {})
+    except Exception:
+        return False
+    found: set[str] = set()
+    for obj in (bef, aft):
+        if not isinstance(obj, dict):
+            continue
+        for key in ("speaker", "restored_speaker", "source_speaker"):
+            v = obj.get(key)
+            if isinstance(v, dict) and v.get("id"):
+                found.add(str(v["id"]))
+        for key in ("speaker_id", "deleted_speaker_id", "restored_speaker_id", "source_speaker_id", "target_speaker_id"):
+            v = obj.get(key)
+            if v:
+                found.add(str(v))
+    return bool(found & speaker_ids)
+
+
+def _has_intervening_conflict(
+    cur: CursorWrapper,
+    *,
+    recording_id: str,
+    since_rev: int,
+    actor_id: str,
+    segment_ids: list[str] | set[str],
+    speaker_ids: list[str] | set[str] = (),
+    is_redo: bool = False,
+) -> bool:
+    """Returnerar True om en kollega (eller aktiv senare egen ändring vid ångra) rört berörda segment/talare."""
+    seg_set = {str(s) for s in segment_ids if s}
+    spk_set = {str(s) for s in speaker_ids if s}
+    if not seg_set and not spk_set:
+        return False
+    rows = cur.fetchall(
+        """
+        SELECT id, rev, actor_id, op_type, undoes_event_id, affected_segment_ids, before_json, after_json
+        FROM transcript_events
+        WHERE recording_id = %s AND rev > %s
+        ORDER BY rev ASC
+        """,
+        (recording_id, since_rev),
+    )
+    my_active_ids: set[str] = set()
+    if not is_redo:
+        for r in rows:
+            if r["actor_id"] != actor_id:
+                continue
+            if r["op_type"] == "undo":
+                if r["undoes_event_id"]:
+                    my_active_ids.discard(r["undoes_event_id"])
+            elif r["op_type"] == "redo":
+                my_active_ids.add(r["id"])
+            else:
+                my_active_ids.add(r["id"])
+
+    for r in rows:
+        if r["actor_id"] == actor_id:
+            if is_redo:
+                if r["op_type"] not in ("undo", "redo"):
+                    pass
+                else:
+                    continue
+            elif r["id"] not in my_active_ids:
+                continue
+        aff = set(json.loads(r["affected_segment_ids"] or "[]"))
+        if (seg_set and (aff & seg_set)) or _event_touches_speaker(r, spk_set):
+            return True
+    return False
 
 
 def _apply_compensating_undo(
@@ -939,11 +1102,8 @@ def _apply_compensating_undo(
             (recording_id, target_event_id, user["id"]),
         )
     else:
-        rows = cur.fetchall(
-            "SELECT * FROM transcript_events WHERE recording_id = %s AND actor_id = %s AND op_type != 'undo' ORDER BY rev DESC LIMIT 30",
-            (recording_id, user["id"]),
-        )
-        ev = next((r for r in rows if r["id"] not in already_undone), None)
+        undo_stack, _ = compute_user_undo_redo_stacks(cur, recording_id, user["id"])
+        ev = undo_stack[-1] if undo_stack else None
 
     if not ev:
         raise HTTPException(status_code=400, detail="Det finns ingen egen ändring att ångra.")
@@ -953,14 +1113,19 @@ def _apply_compensating_undo(
     op = ev["op_type"]
     before = json.loads(ev["before_json"])
     after = json.loads(ev["after_json"])
+    eff_op = str(before.get("redone_op") or "") if op == "redo" else op
     now = utcnow_iso()
 
-    if op in ("edit_text", "restore_original", "toggle_paragraph"):
+    if eff_op in ("edit_text", "restore_original", "toggle_paragraph"):
         b_seg = before["segment"]
-        a_seg = after["segment"]
         cur_seg = cur.fetchone("SELECT * FROM segments WHERE id = %s", (b_seg["id"],))
-        if not cur_seg or cur_seg["deleted_at"] is not None or int(cur_seg["seg_rev"]) != int(a_seg["seg_rev"]):
+        if (
+            not cur_seg
+            or cur_seg["deleted_at"] is not None
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=int(ev["rev"]), actor_id=user["id"], segment_ids=[b_seg["id"]])
+        ):
             _conflict("UNDO_CONFLICT", "Kan inte ångra eftersom en kollega har ändrat segmentet efter dig.")
+        pre_undo_seg = _serialize_segment(cur_seg)
         nr = int(cur_seg["seg_rev"]) + 1
         cur.execute(
             "UPDATE segments SET text = %s, edited = %s, new_paragraph = %s, seg_rev = %s WHERE id = %s",
@@ -977,11 +1142,11 @@ def _apply_compensating_undo(
             op_type="undo",
             undoes_event_id=ev["id"],
             affected_segment_ids=[b_seg["id"]],
-            before_obj={"undone_op": op},
+            before_obj={"undone_op": eff_op, "segment": pre_undo_seg},
             after_obj={"restored_segment": _serialize_segment(u) if u else None},
         )
 
-    if op == "split_segment":
+    if eff_op == "split_segment":
         orig = before["segment"]
         seg_a_after, seg_b_after = after["segments"]
         cur_a = cur.fetchone("SELECT * FROM segments WHERE id = %s", (seg_a_after["id"],))
@@ -989,8 +1154,7 @@ def _apply_compensating_undo(
         if (
             not cur_a or not cur_b
             or cur_a["deleted_at"] is not None or cur_b["deleted_at"] is not None
-            or int(cur_a["seg_rev"]) != int(seg_a_after["seg_rev"])
-            or int(cur_b["seg_rev"]) != int(seg_b_after["seg_rev"])
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=int(ev["rev"]), actor_id=user["id"], segment_ids=[seg_a_after["id"], seg_b_after["id"]])
         ):
             _conflict("UNDO_CONFLICT", "Kan inte ångra delningen eftersom ett av styckena ändrats efteråt.")
         between = cur.fetchone(
@@ -1000,6 +1164,8 @@ def _apply_compensating_undo(
         )
         if between:
             _conflict("UNDO_CONFLICT", "Kan inte ångra delningen eftersom ett nytt stycke infogats emellan.")
+        pre_undo_a = _serialize_segment(cur_a)
+        pre_undo_b = _serialize_segment(cur_b)
         nr_a = int(cur_a["seg_rev"]) + 1
         nr_b = int(cur_b["seg_rev"]) + 1
         cur.execute(
@@ -1021,23 +1187,23 @@ def _apply_compensating_undo(
             op_type="undo",
             undoes_event_id=ev["id"],
             affected_segment_ids=[orig["id"], cur_b["id"]],
-            before_obj={"undone_op": op},
-            after_obj={"restored_segment": _serialize_segment(u) if u else None, "deleted_segment_id": cur_b["id"]},
+            before_obj={"undone_op": eff_op, "segments": [pre_undo_a, pre_undo_b]},
+            after_obj={"restored_segment": _serialize_segment(u) if u else None, "deleted_segment_id": cur_b["id"], "post_rev_b": nr_b},
         )
 
-    if op == "merge_segments":
+    if eff_op == "merge_segments":
         b_a = before["segment_a"]
         b_b = before["segment_b"]
-        a_a = after["segment_a"]
         cur_a = cur.fetchone("SELECT * FROM segments WHERE id = %s", (b_a["id"],))
         cur_b = cur.fetchone("SELECT * FROM segments WHERE id = %s", (b_b["id"],))
         if (
             not cur_a or not cur_b
             or cur_a["deleted_at"] is not None or cur_b["deleted_at"] is None
-            or int(cur_a["seg_rev"]) != int(a_a["seg_rev"])
-            or int(cur_b["seg_rev"]) != int(after["post_rev_b"])
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=int(ev["rev"]), actor_id=user["id"], segment_ids=[b_a["id"], b_b["id"]])
         ):
             _conflict("UNDO_CONFLICT", "Kan inte ångra sammanslagningen eftersom stycket ändrats efteråt.")
+        pre_undo_a = _serialize_segment(cur_a)
+        reparented = list(before.get("reparented_suggestions") or [])
         nr_a = int(cur_a["seg_rev"]) + 1
         nr_b = int(cur_b["seg_rev"]) + 1
         cur.execute(
@@ -1048,7 +1214,7 @@ def _apply_compensating_undo(
             "UPDATE segments SET deleted_at = NULL, merged_into_segment_id = NULL, seg_rev = %s WHERE id = %s",
             (nr_b, b_b["id"]),
         )
-        for sg_id in before.get("reparented_suggestions") or []:
+        for sg_id in reparented:
             cur.execute("UPDATE suggestions SET segment_id = %s WHERE id = %s AND status = 'pending'", (b_b["id"], sg_id))
         ua = cur.fetchone("SELECT * FROM segments WHERE id = %s", (b_a["id"],))
         ub = cur.fetchone("SELECT * FROM segments WHERE id = %s", (b_b["id"],))
@@ -1062,17 +1228,24 @@ def _apply_compensating_undo(
             op_type="undo",
             undoes_event_id=ev["id"],
             affected_segment_ids=[b_a["id"], b_b["id"]],
-            before_obj={"undone_op": op},
+            before_obj={"undone_op": eff_op, "segment_a": pre_undo_a, "reparented_suggestions": reparented},
             after_obj={"restored_segments": [_serialize_segment(ua), _serialize_segment(ub)]},
         )
 
-    if op == "delete_segment":
+    if eff_op == "delete_segment":
         b_seg = before["segment"]
+        staled = list(before.get("staled_suggestions") or [])
         cur_seg = cur.fetchone("SELECT * FROM segments WHERE id = %s", (b_seg["id"],))
-        if not cur_seg or cur_seg["deleted_at"] is None or int(cur_seg["seg_rev"]) != int(after["post_seg_rev"]):
+        if (
+            not cur_seg
+            or cur_seg["deleted_at"] is None
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=int(ev["rev"]), actor_id=user["id"], segment_ids=[b_seg["id"]])
+        ):
             _conflict("UNDO_CONFLICT", "Kan inte återställa borttaget segment.")
         nr = int(cur_seg["seg_rev"]) + 1
         cur.execute("UPDATE segments SET deleted_at = NULL, seg_rev = %s WHERE id = %s", (nr, b_seg["id"]))
+        for sg_id in staled:
+            cur.execute("UPDATE suggestions SET status = 'pending' WHERE id = %s AND status = 'stale'", (sg_id,))
         u = cur.fetchone("SELECT * FROM segments WHERE id = %s", (b_seg["id"],))
         return _append_event(
             cur,
@@ -1084,23 +1257,35 @@ def _apply_compensating_undo(
             op_type="undo",
             undoes_event_id=ev["id"],
             affected_segment_ids=[b_seg["id"]],
-            before_obj={"undone_op": op},
+            before_obj={"undone_op": eff_op, "segment_id": b_seg["id"], "staled_suggestions": staled},
             after_obj={"restored_segment": _serialize_segment(u) if u else None},
         )
 
-    if op == "assign_speaker":
+    if eff_op == "assign_speaker":
         changes = before["changes"]
+        seg_ids = [ch["segment_id"] for ch in changes]
+        if _has_intervening_conflict(cur, recording_id=recording_id, since_rev=int(ev["rev"]), actor_id=user["id"], segment_ids=seg_ids):
+            _conflict("UNDO_CONFLICT", "Kan inte ångra talarbyte eftersom ett stycke ändrats av en kollega.")
+        cur_revs: dict[str, int] = {}
         for ch in changes:
             s = cur.fetchone("SELECT seg_rev, deleted_at FROM segments WHERE id = %s", (ch["segment_id"],))
-            if not s or s["deleted_at"] is not None or int(s["seg_rev"]) != int(ch["post_seg_rev"]):
-                _conflict("UNDO_CONFLICT", "Kan inte ångra talarbyte eftersom ett stycke ändrats av en kollega.")
+            if not s or s["deleted_at"] is not None:
+                _conflict("UNDO_CONFLICT", "Kan inte ångra talarbyte eftersom ett stycke tagits bort.")
+            cur_revs[ch["segment_id"]] = int(s["seg_rev"])
         restored: list[dict[str, Any]] = []
+        redo_changes: list[dict[str, Any]] = []
         for ch in changes:
-            nr = int(ch["post_seg_rev"]) + 1
+            nr = cur_revs[ch["segment_id"]] + 1
             cur.execute("UPDATE segments SET speaker_id = %s, seg_rev = %s WHERE id = %s", (ch["before_speaker_id"], nr, ch["segment_id"]))
             u = cur.fetchone("SELECT * FROM segments WHERE id = %s", (ch["segment_id"],))
             if u:
                 restored.append(_serialize_segment(u))
+            redo_changes.append({
+                "segment_id": ch["segment_id"],
+                "before_speaker_id": ch["before_speaker_id"],
+                "after_speaker_id": ch["after_speaker_id"],
+                "post_undo_rev": nr,
+            })
         return _append_event(
             cur,
             recording_id=recording_id,
@@ -1110,17 +1295,21 @@ def _apply_compensating_undo(
             user=user,
             op_type="undo",
             undoes_event_id=ev["id"],
-            affected_segment_ids=[c["segment_id"] for c in changes],
-            before_obj={"undone_op": op},
+            affected_segment_ids=seg_ids,
+            before_obj={"undone_op": eff_op, "speaker_id": after.get("speaker_id"), "changes": redo_changes},
             after_obj={"restored_segments": restored},
         )
 
-    if op == "rename_speaker":
+    if eff_op == "rename_speaker":
         b_sp = before["speaker"]
-        a_sp = after["speaker"]
         cur_sp = cur.fetchone("SELECT * FROM speakers WHERE id = %s", (b_sp["id"],))
-        if not cur_sp or cur_sp["deleted_at"] is not None or int(cur_sp["speaker_rev"]) != int(a_sp["speaker_rev"]):
+        if (
+            not cur_sp
+            or cur_sp["deleted_at"] is not None
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=int(ev["rev"]), actor_id=user["id"], segment_ids=[], speaker_ids=[b_sp["id"]])
+        ):
             _conflict("UNDO_CONFLICT", "Kan inte ångra namnbytet eftersom talaren ändrats efteråt.")
+        pre_undo_sp = _serialize_speaker(cur_sp)
         nr = int(cur_sp["speaker_rev"]) + 1
         cur.execute("UPDATE speakers SET name = %s, role = %s, speaker_rev = %s WHERE id = %s", (b_sp["name"], b_sp["role"], nr, b_sp["id"]))
         u = cur.fetchone("SELECT * FROM speakers WHERE id = %s", (b_sp["id"],))
@@ -1134,23 +1323,38 @@ def _apply_compensating_undo(
             op_type="undo",
             undoes_event_id=ev["id"],
             affected_segment_ids=[],
-            before_obj={"undone_op": op},
+            before_obj={"undone_op": eff_op, "speaker": pre_undo_sp},
             after_obj={"restored_speaker": _serialize_speaker(u) if u else None},
         )
 
-    if op == "replace_all":
+    if eff_op == "replace_all":
         diffs = before["diffs"]
+        seg_ids = [d["segment_id"] for d in diffs]
+        if _has_intervening_conflict(cur, recording_id=recording_id, since_rev=int(ev["rev"]), actor_id=user["id"], segment_ids=seg_ids):
+            _conflict("UNDO_CONFLICT", "Kan inte ångra 'Ersätt alla' eftersom ett av segmenten ändrats efteråt.")
+        cur_segs: dict[str, dict[str, Any]] = {}
         for d in diffs:
-            s = cur.fetchone("SELECT seg_rev, deleted_at FROM segments WHERE id = %s", (d["segment_id"],))
-            if not s or s["deleted_at"] is not None or int(s["seg_rev"]) != int(d["post_seg_rev"]):
-                _conflict("UNDO_CONFLICT", "Kan inte ångra 'Ersätt alla' eftersom ett av segmenten ändrats efteråt.")
+            s = cur.fetchone("SELECT * FROM segments WHERE id = %s", (d["segment_id"],))
+            if not s or s["deleted_at"] is not None:
+                _conflict("UNDO_CONFLICT", "Kan inte ångra 'Ersätt alla' eftersom ett av segmenten tagits bort.")
+            cur_segs[d["segment_id"]] = s
         restored = []
+        redo_diffs: list[dict[str, Any]] = []
         for d in diffs:
-            nr = int(d["post_seg_rev"]) + 1
+            s = cur_segs[d["segment_id"]]
+            nr = int(s["seg_rev"]) + 1
             cur.execute("UPDATE segments SET text = %s, edited = %s, seg_rev = %s WHERE id = %s", (d["before_text"], d["before_edited"], nr, d["segment_id"]))
             u = cur.fetchone("SELECT * FROM segments WHERE id = %s", (d["segment_id"],))
             if u:
                 restored.append(_serialize_segment(u))
+            redo_diffs.append({
+                "segment_id": d["segment_id"],
+                "before_text": d["before_text"],
+                "before_edited": bool(d["before_edited"]),
+                "after_text": d.get("after_text", s["text"]),
+                "after_edited": bool(d.get("after_edited", s["edited"])),
+                "post_undo_rev": nr,
+            })
         return _append_event(
             cur,
             recording_id=recording_id,
@@ -1160,20 +1364,26 @@ def _apply_compensating_undo(
             user=user,
             op_type="undo",
             undoes_event_id=ev["id"],
-            affected_segment_ids=[d["segment_id"] for d in diffs],
-            before_obj={"undone_op": op},
+            affected_segment_ids=seg_ids,
+            before_obj={"undone_op": eff_op, "find": after.get("find", ""), "replace": after.get("replace", ""), "diffs": redo_diffs},
             after_obj={"restored_segments": restored},
         )
 
-    if op == "resolve_suggestion":
+    if eff_op == "resolve_suggestion":
         sug_id = before["suggestion_id"]
         b_seg = before.get("segment")
         a_seg = after.get("segment")
         restored_seg = None
+        pre_undo_seg = None
         if b_seg and a_seg:
             cur_s = cur.fetchone("SELECT * FROM segments WHERE id = %s", (b_seg["id"],))
-            if not cur_s or cur_s["deleted_at"] is not None or int(cur_s["seg_rev"]) != int(a_seg["seg_rev"]):
+            if (
+                not cur_s
+                or cur_s["deleted_at"] is not None
+                or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=int(ev["rev"]), actor_id=user["id"], segment_ids=[b_seg["id"]])
+            ):
                 _conflict("UNDO_CONFLICT", "Kan inte ångra förslaget eftersom segmentet ändrats efteråt.")
+            pre_undo_seg = _serialize_segment(cur_s)
             nr = int(cur_s["seg_rev"]) + 1
             cur.execute("UPDATE segments SET text = %s, edited = %s, seg_rev = %s WHERE id = %s", (b_seg["text"], b_seg["edited"], nr, b_seg["id"]))
             u = cur.fetchone("SELECT * FROM segments WHERE id = %s", (b_seg["id"],))
@@ -1189,24 +1399,34 @@ def _apply_compensating_undo(
             op_type="undo",
             undoes_event_id=ev["id"],
             affected_segment_ids=[b_seg["id"]] if b_seg else [],
-            before_obj={"undone_op": op},
+            before_obj={"undone_op": eff_op, "suggestion_id": sug_id, "decision": after.get("decision"), "segment": pre_undo_seg},
             after_obj={"suggestion_id": sug_id, "restored_segment": restored_seg},
         )
 
-    if op == "merge_speakers":
+    if eff_op == "merge_speakers":
         src = before["source_speaker"]
         moved = before["moved"]
+        seg_ids = [m["segment_id"] for m in moved]
         cur_src = cur.fetchone("SELECT speaker_rev, deleted_at FROM speakers WHERE id = %s", (src["id"],))
-        if not cur_src or cur_src["deleted_at"] is None or int(cur_src["speaker_rev"]) != int(after["post_source_rev"]):
+        if (
+            not cur_src
+            or cur_src["deleted_at"] is None
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=int(ev["rev"]), actor_id=user["id"], segment_ids=seg_ids, speaker_ids=[src["id"]])
+        ):
             _conflict("UNDO_CONFLICT", "Kan inte ångra talarsammanslagningen.")
+        cur_revs = {}
         for m in moved:
             s = cur.fetchone("SELECT seg_rev, deleted_at FROM segments WHERE id = %s", (m["segment_id"],))
-            if not s or s["deleted_at"] is not None or int(s["seg_rev"]) != int(m["post_seg_rev"]):
+            if not s or s["deleted_at"] is not None:
                 _conflict("UNDO_CONFLICT", "Kan inte ångra talarsammanslagningen eftersom ett stycke ändrats efteråt.")
+            cur_revs[m["segment_id"]] = int(s["seg_rev"])
         nr_sp = int(cur_src["speaker_rev"]) + 1
         cur.execute("UPDATE speakers SET deleted_at = NULL, merged_into_speaker_id = NULL, speaker_rev = %s WHERE id = %s", (nr_sp, src["id"]))
+        redo_moved: list[dict[str, Any]] = []
         for m in moved:
-            cur.execute("UPDATE segments SET speaker_id = %s, seg_rev = %s WHERE id = %s", (src["id"], int(m["post_seg_rev"]) + 1, m["segment_id"]))
+            nr_seg = cur_revs[m["segment_id"]] + 1
+            cur.execute("UPDATE segments SET speaker_id = %s, seg_rev = %s WHERE id = %s", (src["id"], nr_seg, m["segment_id"]))
+            redo_moved.append({"segment_id": m["segment_id"], "post_undo_rev": nr_seg})
         return _append_event(
             cur,
             recording_id=recording_id,
@@ -1216,12 +1436,17 @@ def _apply_compensating_undo(
             user=user,
             op_type="undo",
             undoes_event_id=ev["id"],
-            affected_segment_ids=[m["segment_id"] for m in moved],
-            before_obj={"undone_op": op},
-            after_obj={"restored_speaker_id": src["id"]},
+            affected_segment_ids=seg_ids,
+            before_obj={
+                "undone_op": eff_op,
+                "source_speaker_id": src["id"],
+                "target_speaker_id": after["target_speaker_id"],
+                "moved": redo_moved,
+            },
+            after_obj={"restored_speaker_id": src["id"], "post_source_rev": nr_sp},
         )
 
-    if op == "add_speaker":
+    if eff_op == "add_speaker":
         a_sp = after["speaker"]
         cur_sp = cur.fetchone("SELECT * FROM speakers WHERE id = %s", (a_sp["id"],))
         if not cur_sp or cur_sp["deleted_at"] is not None:
@@ -1232,6 +1457,7 @@ def _apply_compensating_undo(
         )
         if ref:
             _conflict("UNDO_CONFLICT", "Kan inte ångra skapandet av talaren eftersom stycken använder den.")
+        pre_undo_sp = _serialize_speaker(cur_sp)
         nr_sp = int(cur_sp["speaker_rev"]) + 1
         cur.execute("UPDATE speakers SET deleted_at = %s, speaker_rev = %s WHERE id = %s", (now, nr_sp, a_sp["id"]))
         return _append_event(
@@ -1244,12 +1470,13 @@ def _apply_compensating_undo(
             op_type="undo",
             undoes_event_id=ev["id"],
             affected_segment_ids=[],
-            before_obj={"undone_op": op},
-            after_obj={"deleted_speaker_id": a_sp["id"]},
+            before_obj={"undone_op": eff_op, "speaker": pre_undo_sp},
+            after_obj={"deleted_speaker_id": a_sp["id"], "post_speaker_rev": nr_sp},
         )
 
-    if op == "set_review_status":
+    if eff_op == "set_review_status":
         b_rs = before["review_status"]
+        a_rs = after["review_status"]
         cur.execute(
             "UPDATE recordings SET review_state = %s, reviewed_until_ms = %s, reviewer_name = %s, reviewed_at = %s WHERE id = %s",
             (b_rs["state"], b_rs.get("reviewed_until_ms"), b_rs.get("reviewer"), b_rs.get("reviewed_at"), recording_id),
@@ -1264,28 +1491,30 @@ def _apply_compensating_undo(
             op_type="undo",
             undoes_event_id=ev["id"],
             affected_segment_ids=[],
-            before_obj={"undone_op": op},
+            before_obj={"undone_op": eff_op, "review_status": a_rs},
             after_obj={"restored_review_status": b_rs},
         )
 
-    if op == "accept_all_suggestions":
+    if eff_op == "accept_all_suggestions":
         diffs = list(reversed(before["diffs"]))
-        # Verifiera att varje berört segment har kvar sin senaste post_seg_rev
-        latest_rev_by_seg: dict[str, int] = {}
-        for d in before["diffs"]:
-            latest_rev_by_seg[d["segment_id"]] = int(d["post_seg_rev"])
-        for seg_id, expected_rev in latest_rev_by_seg.items():
-            s = cur.fetchone("SELECT seg_rev, deleted_at FROM segments WHERE id = %s", (seg_id,))
-            if not s or s["deleted_at"] is not None or int(s["seg_rev"]) != expected_rev:
-                _conflict("UNDO_CONFLICT", "Kan inte ångra 'Godkänn alla' eftersom ett segment ändrats efteråt.")
-        # Återställ varje segment till sitt första before_text/before_edited
         first_by_seg: dict[str, dict[str, Any]] = {}
         for d in before["diffs"]:
             if d["segment_id"] not in first_by_seg:
                 first_by_seg[d["segment_id"]] = d
+        seg_ids = list(first_by_seg.keys())
+        if _has_intervening_conflict(cur, recording_id=recording_id, since_rev=int(ev["rev"]), actor_id=user["id"], segment_ids=seg_ids):
+            _conflict("UNDO_CONFLICT", "Kan inte ångra 'Godkänn alla' eftersom ett segment ändrats efteråt.")
+        cur_segs_by_id: dict[str, dict[str, Any]] = {}
+        for seg_id in seg_ids:
+            s = cur.fetchone("SELECT * FROM segments WHERE id = %s", (seg_id,))
+            if not s or s["deleted_at"] is not None:
+                _conflict("UNDO_CONFLICT", "Kan inte ångra 'Godkänn alla' eftersom ett segment tagits bort.")
+            cur_segs_by_id[seg_id] = s
         restored = []
+        redo_seg_changes: list[dict[str, Any]] = []
         for seg_id, d in first_by_seg.items():
-            nr = latest_rev_by_seg[seg_id] + 1
+            cur_s = cur_segs_by_id[seg_id]
+            nr = int(cur_s["seg_rev"]) + 1
             cur.execute(
                 "UPDATE segments SET text = %s, edited = %s, seg_rev = %s WHERE id = %s",
                 (d["before_text"], d["before_edited"], nr, seg_id),
@@ -1293,6 +1522,15 @@ def _apply_compensating_undo(
             u = cur.fetchone("SELECT * FROM segments WHERE id = %s", (seg_id,))
             if u:
                 restored.append(_serialize_segment(u))
+            redo_seg_changes.append({
+                "segment_id": seg_id,
+                "before_text": d["before_text"],
+                "before_edited": bool(d["before_edited"]),
+                "after_text": cur_s["text"],
+                "after_edited": bool(cur_s["edited"]),
+                "post_undo_rev": nr,
+            })
+        sug_ids = [d["suggestion_id"] for d in before["diffs"]]
         for d in diffs:
             cur.execute("UPDATE suggestions SET status = 'pending', resolved_by = NULL, resolved_at = NULL WHERE id = %s", (d["suggestion_id"],))
         return _append_event(
@@ -1304,12 +1542,540 @@ def _apply_compensating_undo(
             user=user,
             op_type="undo",
             undoes_event_id=ev["id"],
-            affected_segment_ids=list(first_by_seg.keys()),
-            before_obj={"undone_op": op},
+            affected_segment_ids=seg_ids,
+            before_obj={
+                "undone_op": eff_op,
+                "suggestion_ids": sug_ids,
+                "suggestion_seg_map": {d["suggestion_id"]: d["segment_id"] for d in before["diffs"]},
+                "seg_changes": redo_seg_changes,
+            },
             after_obj={"restored_segments": restored},
         )
 
-    raise HTTPException(status_code=400, detail=f"Ångra stöds inte för operationstypen {op}.")
+    raise HTTPException(status_code=400, detail=f"Ångra stöds inte för operationstypen {eff_op or op}.")
+
+
+def _apply_compensating_redo(
+    cur: CursorWrapper,
+    *,
+    recording_id: str,
+    prev_rev: int,
+    prev_hash: str,
+    client_op_id: str,
+    user: dict[str, Any],
+    target_event_id: str | None,
+) -> dict[str, Any]:
+    """Per-användar kompenserande Gör om: återinför senaste ångrade händelse som ny forward-händelse."""
+    undone_rows = cur.fetchall(
+        "SELECT undoes_event_id FROM transcript_events WHERE recording_id = %s AND undoes_event_id IS NOT NULL",
+        (recording_id,),
+    )
+    already_reversed = {r["undoes_event_id"] for r in undone_rows}
+
+    if target_event_id:
+        undo_ev = cur.fetchone(
+            "SELECT * FROM transcript_events WHERE recording_id = %s AND id = %s AND actor_id = %s AND op_type = 'undo'",
+            (recording_id, target_event_id, user["id"]),
+        )
+    else:
+        _, redo_stack = compute_user_undo_redo_stacks(cur, recording_id, user["id"])
+        undo_ev = redo_stack[-1] if redo_stack else None
+
+    if not undo_ev:
+        raise HTTPException(status_code=400, detail="Det finns ingen ångrad ändring att göra om.")
+    if undo_ev["id"] in already_reversed:
+        _conflict("ALREADY_REDONE", "Ändringen har redan gjorts om.")
+
+    u_before = json.loads(undo_ev["before_json"])
+    u_after = json.loads(undo_ev["after_json"])
+    base_op = str(u_before.get("undone_op") or "")
+    u_rev = int(undo_ev["rev"])
+    now = utcnow_iso()
+
+    if base_op in ("edit_text", "restore_original", "toggle_paragraph"):
+        target_seg = u_before.get("segment")
+        if not target_seg:
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        cur_seg = cur.fetchone("SELECT * FROM segments WHERE id = %s", (target_seg["id"],))
+        if (
+            not cur_seg
+            or cur_seg["deleted_at"] is not None
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=u_rev, actor_id=user["id"], segment_ids=[target_seg["id"]], is_redo=True)
+        ):
+            _conflict("REDO_CONFLICT", "Kan inte göra om eftersom segmentet har ändrats efteråt.")
+        pre_redo = _serialize_segment(cur_seg)
+        nr = int(cur_seg["seg_rev"]) + 1
+        cur.execute(
+            "UPDATE segments SET text = %s, edited = %s, new_paragraph = %s, seg_rev = %s WHERE id = %s",
+            (target_seg["text"], target_seg["edited"], target_seg["new_paragraph"], nr, target_seg["id"]),
+        )
+        u = cur.fetchone("SELECT * FROM segments WHERE id = %s", (target_seg["id"],))
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=[target_seg["id"]],
+            before_obj={"redone_op": base_op, "segment": pre_redo},
+            after_obj={"segment": _serialize_segment(u) if u else None},
+        )
+
+    if base_op == "split_segment":
+        segs_before_undo = u_before.get("segments")
+        if not segs_before_undo:
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        target_a, target_b = segs_before_undo
+        cur_a = cur.fetchone("SELECT * FROM segments WHERE id = %s", (target_a["id"],))
+        cur_b = cur.fetchone("SELECT * FROM segments WHERE id = %s", (target_b["id"],))
+        if (
+            not cur_a or not cur_b
+            or cur_a["deleted_at"] is not None or cur_b["deleted_at"] is None
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=u_rev, actor_id=user["id"], segment_ids=[target_a["id"], target_b["id"]], is_redo=True)
+        ):
+            _conflict("REDO_CONFLICT", "Kan inte göra om delningen eftersom stycket ändrats efteråt.")
+        between = cur.fetchone(
+            'SELECT id FROM segments WHERE recording_id = %s AND deleted_at IS NULL '
+            'AND order_key COLLATE "C" > %s AND order_key COLLATE "C" < %s LIMIT 1',
+            (recording_id, cur_a["order_key"], cur_b["order_key"]),
+        )
+        if between:
+            _conflict("REDO_CONFLICT", "Kan inte göra om delningen eftersom ett nytt stycke infogats emellan.")
+        pre_redo_a = _serialize_segment(cur_a)
+        nr_a = int(cur_a["seg_rev"]) + 1
+        nr_b = int(cur_b["seg_rev"]) + 1
+        cur.execute(
+            "UPDATE segments SET end_ms = %s, text = %s, edited = %s, seg_rev = %s WHERE id = %s",
+            (target_a["end_ms"], target_a["text"], target_a["edited"], nr_a, cur_a["id"]),
+        )
+        cur.execute(
+            "UPDATE segments SET deleted_at = NULL, merged_into_segment_id = NULL, seg_rev = %s WHERE id = %s",
+            (nr_b, cur_b["id"]),
+        )
+        ua = cur.fetchone("SELECT * FROM segments WHERE id = %s", (cur_a["id"],))
+        ub = cur.fetchone("SELECT * FROM segments WHERE id = %s", (cur_b["id"],))
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=[cur_a["id"], cur_b["id"]],
+            before_obj={"redone_op": base_op, "segment": pre_redo_a},
+            after_obj={"segments": [_serialize_segment(ua), _serialize_segment(ub)]},
+        )
+
+    if base_op == "merge_segments":
+        target_a = u_before.get("segment_a")
+        restored_pair = u_after.get("restored_segments")
+        reparented = list(u_before.get("reparented_suggestions") or [])
+        if not target_a or not restored_pair or len(restored_pair) != 2:
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        post_a, post_b = restored_pair
+        cur_a = cur.fetchone("SELECT * FROM segments WHERE id = %s", (post_a["id"],))
+        cur_b = cur.fetchone("SELECT * FROM segments WHERE id = %s", (post_b["id"],))
+        if (
+            not cur_a or not cur_b
+            or cur_a["deleted_at"] is not None or cur_b["deleted_at"] is not None
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=u_rev, actor_id=user["id"], segment_ids=[post_a["id"], post_b["id"]], is_redo=True)
+        ):
+            _conflict("REDO_CONFLICT", "Kan inte göra om sammanslagningen eftersom ett av styckena ändrats efteråt.")
+        between = cur.fetchone(
+            'SELECT id FROM segments WHERE recording_id = %s AND deleted_at IS NULL '
+            'AND order_key COLLATE "C" > %s AND order_key COLLATE "C" < %s LIMIT 1',
+            (recording_id, cur_a["order_key"], cur_b["order_key"]),
+        )
+        if between:
+            _conflict("REDO_CONFLICT", "Kan inte göra om sammanslagningen eftersom ett nytt stycke infogats emellan.")
+        pre_a = _serialize_segment(cur_a)
+        pre_b = _serialize_segment(cur_b)
+        nr_a = int(cur_a["seg_rev"]) + 1
+        nr_b = int(cur_b["seg_rev"]) + 1
+        cur.execute(
+            "UPDATE segments SET end_ms = %s, text = %s, raw_text = %s, edited = %s, merged = %s, seg_rev = %s WHERE id = %s",
+            (target_a["end_ms"], target_a["text"], target_a["raw_text"], target_a["edited"], target_a["merged"], nr_a, cur_a["id"]),
+        )
+        cur.execute(
+            "UPDATE segments SET deleted_at = %s, merged_into_segment_id = %s, seg_rev = %s WHERE id = %s",
+            (now, cur_a["id"], nr_b, cur_b["id"]),
+        )
+        for sg_id in reparented:
+            cur.execute("UPDATE suggestions SET segment_id = %s WHERE id = %s AND status = 'pending'", (cur_a["id"], sg_id))
+        ua = cur.fetchone("SELECT * FROM segments WHERE id = %s", (cur_a["id"],))
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=[cur_a["id"], cur_b["id"]],
+            before_obj={"redone_op": base_op, "segment_a": pre_a, "segment_b": pre_b, "reparented_suggestions": reparented},
+            after_obj={"segment_a": _serialize_segment(ua), "deleted_segment_id": cur_b["id"], "post_rev_b": nr_b},
+        )
+
+    if base_op == "delete_segment":
+        restored = u_after.get("restored_segment")
+        staled = list(u_before.get("staled_suggestions") or [])
+        if not restored:
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        cur_seg = cur.fetchone("SELECT * FROM segments WHERE id = %s", (restored["id"],))
+        if (
+            not cur_seg
+            or cur_seg["deleted_at"] is not None
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=u_rev, actor_id=user["id"], segment_ids=[restored["id"]], is_redo=True)
+        ):
+            _conflict("REDO_CONFLICT", "Kan inte göra om borttagningen eftersom segmentet ändrats efteråt.")
+        cnt_row = cur.fetchone("SELECT COUNT(*) AS c FROM segments WHERE recording_id = %s AND deleted_at IS NULL", (recording_id,))
+        if not cnt_row or int(cnt_row["c"]) <= 1:
+            raise HTTPException(status_code=400, detail="Det sista återstående segmentet kan inte tas bort.")
+        pre_redo = _serialize_segment(cur_seg)
+        nr = int(cur_seg["seg_rev"]) + 1
+        cur.execute("UPDATE segments SET deleted_at = %s, seg_rev = %s WHERE id = %s", (now, nr, cur_seg["id"]))
+        for sg_id in staled:
+            cur.execute("UPDATE suggestions SET status = 'stale' WHERE id = %s AND status = 'pending'", (sg_id,))
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=[cur_seg["id"]],
+            before_obj={"redone_op": base_op, "segment": pre_redo, "staled_suggestions": staled},
+            after_obj={"deleted_segment_id": cur_seg["id"], "post_seg_rev": nr},
+        )
+
+    if base_op == "assign_speaker":
+        changes = u_before.get("changes") or []
+        target_sp = u_before.get("speaker_id")
+        if not changes:
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        if target_sp is not None:
+            sp = cur.fetchone("SELECT * FROM speakers WHERE recording_id = %s AND id = %s", (recording_id, target_sp))
+            if not sp or sp["deleted_at"] is not None:
+                _conflict("REDO_CONFLICT", "Kan inte göra om talarbytet eftersom talaren tagits bort.")
+        seg_ids = [ch["segment_id"] for ch in changes]
+        if _has_intervening_conflict(cur, recording_id=recording_id, since_rev=u_rev, actor_id=user["id"], segment_ids=seg_ids, is_redo=True):
+            _conflict("REDO_CONFLICT", "Kan inte göra om talarbytet eftersom ett stycke ändrats efteråt.")
+        cur_revs = {}
+        for ch in changes:
+            s = cur.fetchone("SELECT seg_rev, deleted_at FROM segments WHERE id = %s", (ch["segment_id"],))
+            if not s or s["deleted_at"] is not None:
+                _conflict("REDO_CONFLICT", "Kan inte göra om talarbytet eftersom ett stycke tagits bort.")
+            cur_revs[ch["segment_id"]] = int(s["seg_rev"])
+        fwd_changes: list[dict[str, Any]] = []
+        updated_segs: list[dict[str, Any]] = []
+        for ch in changes:
+            nr = cur_revs[ch["segment_id"]] + 1
+            cur.execute("UPDATE segments SET speaker_id = %s, seg_rev = %s WHERE id = %s", (ch["after_speaker_id"], nr, ch["segment_id"]))
+            u = cur.fetchone("SELECT * FROM segments WHERE id = %s", (ch["segment_id"],))
+            if u:
+                updated_segs.append(_serialize_segment(u))
+            fwd_changes.append({
+                "segment_id": ch["segment_id"],
+                "before_speaker_id": ch["before_speaker_id"],
+                "after_speaker_id": ch["after_speaker_id"],
+                "post_seg_rev": nr,
+            })
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=seg_ids,
+            before_obj={"redone_op": base_op, "changes": fwd_changes},
+            after_obj={"speaker_id": target_sp, "segments": updated_segs},
+        )
+
+    if base_op == "rename_speaker":
+        target_sp = u_before.get("speaker")
+        if not target_sp:
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        cur_sp = cur.fetchone("SELECT * FROM speakers WHERE id = %s", (target_sp["id"],))
+        if (
+            not cur_sp
+            or cur_sp["deleted_at"] is not None
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=u_rev, actor_id=user["id"], segment_ids=[], speaker_ids=[target_sp["id"]], is_redo=True)
+        ):
+            _conflict("REDO_CONFLICT", "Kan inte göra om namnbytet eftersom talaren ändrats efteråt.")
+        pre_redo = _serialize_speaker(cur_sp)
+        nr = int(cur_sp["speaker_rev"]) + 1
+        cur.execute("UPDATE speakers SET name = %s, role = %s, speaker_rev = %s WHERE id = %s", (target_sp["name"], target_sp["role"], nr, cur_sp["id"]))
+        u = cur.fetchone("SELECT * FROM speakers WHERE id = %s", (cur_sp["id"],))
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=[],
+            before_obj={"redone_op": base_op, "speaker": pre_redo},
+            after_obj={"speaker": _serialize_speaker(u) if u else None},
+        )
+
+    if base_op == "add_speaker":
+        del_id = u_after.get("deleted_speaker_id")
+        if not del_id:
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        cur_sp = cur.fetchone("SELECT * FROM speakers WHERE id = %s", (del_id,))
+        if (
+            not cur_sp
+            or cur_sp["deleted_at"] is None
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=u_rev, actor_id=user["id"], segment_ids=[], speaker_ids=[del_id], is_redo=True)
+        ):
+            _conflict("REDO_CONFLICT", "Kan inte göra om skapandet av talaren.")
+        nr = int(cur_sp["speaker_rev"]) + 1
+        cur.execute("UPDATE speakers SET deleted_at = NULL, speaker_rev = %s WHERE id = %s", (nr, del_id))
+        u = cur.fetchone("SELECT * FROM speakers WHERE id = %s", (del_id,))
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=[],
+            before_obj={"redone_op": base_op},
+            after_obj={"speaker": _serialize_speaker(u) if u else None},
+        )
+
+    if base_op == "merge_speakers":
+        src_id = u_before.get("source_speaker_id")
+        dst_id = u_before.get("target_speaker_id")
+        moved = u_before.get("moved") or []
+        if not src_id or not dst_id:
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        seg_ids = [m["segment_id"] for m in moved]
+        cur_src = cur.fetchone("SELECT * FROM speakers WHERE id = %s", (src_id,))
+        cur_dst = cur.fetchone("SELECT * FROM speakers WHERE id = %s", (dst_id,))
+        if (
+            not cur_src or not cur_dst
+            or cur_src["deleted_at"] is not None or cur_dst["deleted_at"] is not None
+            or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=u_rev, actor_id=user["id"], segment_ids=seg_ids, speaker_ids=[src_id, dst_id], is_redo=True)
+        ):
+            _conflict("REDO_CONFLICT", "Kan inte göra om talarsammanslagningen.")
+        cur_revs = {}
+        for m in moved:
+            s = cur.fetchone("SELECT seg_rev, deleted_at FROM segments WHERE id = %s", (m["segment_id"],))
+            if not s or s["deleted_at"] is not None:
+                _conflict("REDO_CONFLICT", "Kan inte göra om talarsammanslagningen eftersom ett stycke tagits bort.")
+            cur_revs[m["segment_id"]] = int(s["seg_rev"])
+        pre_src = _serialize_speaker(cur_src)
+        fwd_moved: list[dict[str, Any]] = []
+        for m in moved:
+            nr = cur_revs[m["segment_id"]] + 1
+            cur.execute("UPDATE segments SET speaker_id = %s, seg_rev = %s WHERE id = %s", (dst_id, nr, m["segment_id"]))
+            fwd_moved.append({"segment_id": m["segment_id"], "post_seg_rev": nr})
+        new_src_rev = int(cur_src["speaker_rev"]) + 1
+        cur.execute(
+            "UPDATE speakers SET deleted_at = %s, merged_into_speaker_id = %s, speaker_rev = %s WHERE id = %s",
+            (now, dst_id, new_src_rev, src_id),
+        )
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=seg_ids,
+            before_obj={"redone_op": base_op, "source_speaker": pre_src, "moved": fwd_moved},
+            after_obj={"source_speaker_id": src_id, "target_speaker_id": dst_id, "post_source_rev": new_src_rev, "moved_count": len(fwd_moved)},
+        )
+
+    if base_op == "replace_all":
+        diffs = u_before.get("diffs") or []
+        if not diffs:
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        seg_ids = [d["segment_id"] for d in diffs]
+        if _has_intervening_conflict(cur, recording_id=recording_id, since_rev=u_rev, actor_id=user["id"], segment_ids=seg_ids, is_redo=True):
+            _conflict("REDO_CONFLICT", "Kan inte göra om 'Ersätt alla' eftersom ett av segmenten ändrats efteråt.")
+        cur_revs = {}
+        for d in diffs:
+            s = cur.fetchone("SELECT seg_rev, deleted_at FROM segments WHERE id = %s", (d["segment_id"],))
+            if not s or s["deleted_at"] is not None:
+                _conflict("REDO_CONFLICT", "Kan inte göra om 'Ersätt alla' eftersom ett av segmenten tagits bort.")
+            cur_revs[d["segment_id"]] = int(s["seg_rev"])
+        fwd_diffs: list[dict[str, Any]] = []
+        updated_segs: list[dict[str, Any]] = []
+        for d in diffs:
+            nr = cur_revs[d["segment_id"]] + 1
+            cur.execute("UPDATE segments SET text = %s, edited = %s, seg_rev = %s WHERE id = %s", (d["after_text"], d["after_edited"], nr, d["segment_id"]))
+            u = cur.fetchone("SELECT * FROM segments WHERE id = %s", (d["segment_id"],))
+            if u:
+                updated_segs.append(_serialize_segment(u))
+            fwd_diffs.append({
+                "segment_id": d["segment_id"],
+                "before_text": d["before_text"],
+                "before_edited": bool(d["before_edited"]),
+                "after_text": d["after_text"],
+                "after_edited": bool(d["after_edited"]),
+                "post_seg_rev": nr,
+            })
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=seg_ids,
+            before_obj={"redone_op": base_op, "diffs": fwd_diffs},
+            after_obj={"find": u_before.get("find", ""), "replace": u_before.get("replace", ""), "segments": updated_segs, "skipped_segments": []},
+        )
+
+    if base_op == "resolve_suggestion":
+        sug_id = u_before.get("suggestion_id")
+        decision = u_before.get("decision")
+        target_seg = u_before.get("segment")
+        if not sug_id or decision not in ("accepted", "dismissed"):
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        sg = cur.fetchone("SELECT * FROM suggestions WHERE recording_id = %s AND id = %s", (recording_id, sug_id))
+        if not sg or sg["status"] != "pending":
+            _conflict("REDO_CONFLICT", "Förslaget har redan hanterats.")
+        pre_redo_seg = None
+        after_redo_seg = None
+        affected_ids: list[str] = []
+        if target_seg:
+            cur_s = cur.fetchone("SELECT * FROM segments WHERE id = %s", (target_seg["id"],))
+            if (
+                not cur_s
+                or cur_s["deleted_at"] is not None
+                or _has_intervening_conflict(cur, recording_id=recording_id, since_rev=u_rev, actor_id=user["id"], segment_ids=[target_seg["id"]], is_redo=True)
+            ):
+                _conflict("REDO_CONFLICT", "Kan inte göra om förslaget eftersom segmentet ändrats efteråt.")
+            pre_redo_seg = _serialize_segment(cur_s)
+            nr = int(cur_s["seg_rev"]) + 1
+            cur.execute("UPDATE segments SET text = %s, edited = %s, seg_rev = %s WHERE id = %s", (target_seg["text"], target_seg["edited"], nr, cur_s["id"]))
+            u = cur.fetchone("SELECT * FROM segments WHERE id = %s", (cur_s["id"],))
+            after_redo_seg = _serialize_segment(u) if u else None
+            affected_ids.append(cur_s["id"])
+        cur.execute(
+            "UPDATE suggestions SET status = %s, resolved_by = %s, resolved_at = %s WHERE id = %s AND status = 'pending'",
+            (decision, user["id"], now, sug_id),
+        )
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=affected_ids,
+            before_obj={"redone_op": base_op, "suggestion_id": sug_id, "segment": pre_redo_seg},
+            after_obj={"suggestion_id": sug_id, "decision": decision, "segment": after_redo_seg},
+        )
+
+    if base_op == "set_review_status":
+        target_rs = u_before.get("review_status")
+        prev_rs = u_after.get("restored_review_status")
+        if not target_rs or not prev_rs:
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        cur.execute(
+            "UPDATE recordings SET review_state = %s, reviewed_until_ms = %s, reviewer_name = %s, reviewed_at = %s WHERE id = %s",
+            (target_rs["state"], target_rs.get("reviewed_until_ms"), target_rs.get("reviewer"), target_rs.get("reviewed_at"), recording_id),
+        )
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=[],
+            before_obj={"redone_op": base_op, "review_status": prev_rs},
+            after_obj={"review_status": target_rs},
+        )
+
+    if base_op == "accept_all_suggestions":
+        seg_changes = u_before.get("seg_changes") or []
+        sug_ids = u_before.get("suggestion_ids") or []
+        sug_seg_map = u_before.get("suggestion_seg_map") or {}
+        if not seg_changes or not sug_ids:
+            raise HTTPException(status_code=400, detail="Äldre ångring saknar underlag för Gör om.")
+        seg_ids = [sc["segment_id"] for sc in seg_changes]
+        if _has_intervening_conflict(cur, recording_id=recording_id, since_rev=u_rev, actor_id=user["id"], segment_ids=seg_ids, is_redo=True):
+            _conflict("REDO_CONFLICT", "Kan inte göra om 'Godkänn alla' eftersom ett segment ändrats efteråt.")
+        cur_revs = {}
+        for sc in seg_changes:
+            s = cur.fetchone("SELECT seg_rev, deleted_at FROM segments WHERE id = %s", (sc["segment_id"],))
+            if not s or s["deleted_at"] is not None:
+                _conflict("REDO_CONFLICT", "Kan inte göra om 'Godkänn alla' eftersom ett segment tagits bort.")
+            cur_revs[sc["segment_id"]] = int(s["seg_rev"])
+        for sg_id in sug_ids:
+            sg = cur.fetchone("SELECT status FROM suggestions WHERE recording_id = %s AND id = %s", (recording_id, sg_id))
+            if not sg or sg["status"] != "pending":
+                _conflict("REDO_CONFLICT", "Kan inte göra om 'Godkänn alla' eftersom ett förslag redan hanterats.")
+        new_rev_by_seg: dict[str, int] = {}
+        sc_by_seg: dict[str, dict[str, Any]] = {}
+        for sc in seg_changes:
+            nr = cur_revs[sc["segment_id"]] + 1
+            cur.execute(
+                "UPDATE segments SET text = %s, edited = %s, seg_rev = %s WHERE id = %s",
+                (sc["after_text"], sc["after_edited"], nr, sc["segment_id"]),
+            )
+            new_rev_by_seg[sc["segment_id"]] = nr
+            sc_by_seg[sc["segment_id"]] = sc
+        fwd_diffs: list[dict[str, Any]] = []
+        for sg_id in sug_ids:
+            cur.execute(
+                "UPDATE suggestions SET status = 'accepted', resolved_by = %s, resolved_at = %s WHERE id = %s",
+                (user["id"], now, sg_id),
+            )
+            sid = sug_seg_map.get(sg_id, seg_changes[0]["segment_id"])
+            sc = sc_by_seg[sid]
+            fwd_diffs.append({
+                "suggestion_id": sg_id,
+                "segment_id": sid,
+                "before_text": sc["before_text"],
+                "before_edited": bool(sc["before_edited"]),
+                "after_text": sc["after_text"],
+                "after_edited": bool(sc["after_edited"]),
+                "post_seg_rev": new_rev_by_seg[sid],
+            })
+        return _append_event(
+            cur,
+            recording_id=recording_id,
+            prev_rev=prev_rev,
+            prev_hash=prev_hash,
+            client_op_id=client_op_id,
+            user=user,
+            op_type="redo",
+            undoes_event_id=undo_ev["id"],
+            affected_segment_ids=list(new_rev_by_seg.keys()),
+            before_obj={"redone_op": base_op, "diffs": fwd_diffs},
+            after_obj={"accepted_count": len(sug_ids), "skipped_segments": []},
+        )
+
+    raise HTTPException(status_code=400, detail=f"Gör om stöds inte för operationstypen {base_op}.")
 
 
 def acquire_or_renew_lease(

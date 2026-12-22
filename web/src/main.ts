@@ -504,6 +504,21 @@ async function reloadSnapshotPreservingEdit(recId: string): Promise<void> {
   }
 }
 
+let undoRedoBusy = false;
+
+async function runUndoRedo(opType: 'undo' | 'redo'): Promise<void> {
+  if (undoRedoBusy || !snapshot || snapshot.my_role === 'viewer') return;
+  const ur = snapshot.undo_redo;
+  if (opType === 'undo' && ur && !ur.can_undo) return;
+  if (opType === 'redo' && ur && !ur.can_redo) return;
+  undoRedoBusy = true;
+  try {
+    await runOp(opType, {});
+  } finally {
+    undoRedoBusy = false;
+  }
+}
+
 async function runOp(opType: string, payload: Record<string, unknown>, successMsg?: string): Promise<boolean> {
   if (!activeRecordingId) return false;
   try {
@@ -817,7 +832,6 @@ function renderParagraphsHtml(): string {
   const leasesMap = new Map(snapshot.leases.map((l) => [l.segment_id, l]));
   const searchTerms = parseSearchTerms(searchQuery);
   const paragraphs = groupParagraphs(snapshot.segments, snapshot.speakers);
-  const lastSegId = snapshot.segments[snapshot.segments.length - 1]?.id || null;
 
   const filtered = paragraphs.filter((p) => {
     if (filterSpeakerId) {
@@ -847,7 +861,17 @@ function renderParagraphsHtml(): string {
           const segSugs = pendingSugs.filter((sg) => (!sg.segment_id || sg.segment_id === seg.id) && seg.text.includes(sg.find));
 
           if (editingSegId === seg.id && canEdit) {
-            const isLast = seg.id === lastSegId;
+            const segIdx = snapshot!.segments.findIndex((s) => s.id === seg.id);
+            const nxtSeg = segIdx >= 0 ? snapshot!.segments[segIdx + 1] : undefined;
+            const nxtInNextRow = !!nxtSeg && (nxtSeg.new_paragraph || nxtSeg.speaker_id !== seg.speaker_id);
+            const nxtSpkName = nxtSeg
+              ? (nxtSeg.speaker_id ? snapshot!.speakers.find((sp) => sp.id === nxtSeg.speaker_id)?.name : null) || 'Okänd'
+              : '';
+            const nxtPreview = nxtSeg ? (nxtSeg.text.length > 48 ? `${nxtSeg.text.slice(0, 48)}…` : nxtSeg.text) : '';
+            const mergeLabel = nxtInNextRow ? 'Slå ihop med raden under ↓' : 'Slå ihop med nästa ↓';
+            const mergeTitle = nxtSeg
+              ? `Slå ihop med ${nxtInNextRow ? `raden under (${fmtHms(nxtSeg.start_ms)}, ${nxtSpkName})` : `nästa mening (${fmtHms(nxtSeg.start_ms)})`}: "${nxtPreview}"`
+              : '';
             return `
               <div class="redig-box" data-edit-box="${esc(seg.id)}">
                 <textarea id="active-seg-ta" rows="3">${esc(seg.text)}</textarea>
@@ -855,7 +879,7 @@ function renderParagraphsHtml(): string {
                   <div style="display:inline-flex;gap:4px;flex-wrap:wrap">
                     <button type="button" class="btn-ghost" id="ta-play">▶ Spela</button>
                     <button type="button" class="btn-ghost" id="ta-split">Dela</button>
-                    ${!isLast ? `<button type="button" class="btn-ghost" id="ta-merge">Slå ihop</button>` : ''}
+                    ${nxtSeg ? `<button type="button" class="btn-ghost" id="ta-merge" data-merge-target="${esc(nxtSeg.id)}" data-merge-next-row="${nxtInNextRow ? '1' : '0'}" title="${esc(mergeTitle)}">${mergeLabel}</button>` : ''}
                     <button type="button" class="btn-ghost" id="ta-para">${seg.new_paragraph ? 'Foga samman' : 'Nytt stycke'}</button>
                     ${seg.edited ? `<button type="button" class="btn-ghost" id="ta-restore">Återställ</button>` : ''}
                     <button type="button" class="btn-ghost" id="ta-del" style="color:var(--danger)">Ta bort</button>
@@ -1092,6 +1116,18 @@ function renderRecordingScreen(): string {
 
   const paragraphsHtml = renderParagraphsHtml();
   const hasQ = searchQuery.trim().length > 0;
+  const ur = snapshot.undo_redo;
+  const canUndo = ur ? ur.can_undo : rec.rev > 0;
+  const canRedo = ur ? ur.can_redo : false;
+  const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+  const undoKey = isMac ? '⌘Z' : 'Ctrl+Z';
+  const redoKey = isMac ? '⇧⌘Z' : 'Ctrl+Y';
+  const undoTitle = canUndo
+    ? `Ångra${ur?.next_undo_op ? `: ${OP_LABELS[ur.next_undo_op] || ur.next_undo_op}` : ''} (${undoKey})${ur && ur.undo_count > 1 ? ` · ${ur.undo_count} steg` : ''}`
+    : `Ångra (${undoKey})`;
+  const redoTitle = canRedo
+    ? `Gör om${ur?.next_redo_op ? `: ${OP_LABELS[ur.next_redo_op] || ur.next_redo_op}` : ''} (${redoKey})${ur && ur.redo_count > 1 ? ` · ${ur.redo_count} steg` : ''}`
+    : `Gör om (${redoKey})`;
 
   return `
     <main class="page-body">
@@ -1156,7 +1192,14 @@ function renderRecordingScreen(): string {
         <div class="doc-toolbar">
           <div class="talare-rad">${speakerChipsHtml}</div>
           <div class="search-wrap">
-            ${canEdit && rec.rev > 0 ? `<button type="button" class="btn-ghost" id="btn-undo">↶ Ångra</button>` : ''}
+            ${
+              canEdit
+                ? `<span class="undo-redo-group">
+                     <button type="button" class="btn-ghost undo-btn" id="btn-undo" title="${esc(undoTitle)}"${canUndo ? '' : ' disabled'}>↶ Ångra</button>
+                     <button type="button" class="btn-ghost undo-btn" id="btn-redo" title="${esc(redoTitle)}"${canRedo ? '' : ' disabled'}>↷ Gör om</button>
+                   </span>`
+                : ''
+            }
             <input id="inp-search" class="search-input" type="search" value="${esc(searchQuery)}" placeholder="Sök i texten" />
             <span id="sok-nav-wrap" style="display:inline-flex;align-items:center;gap:4px"${hasQ ? '' : ' hidden'}>
               <span class="search-count tabular" id="sok-traff-info">${hasQ ? (lastSearchMatchTotal > 0 ? `${activeSearchMatchIdx + 1}/${lastSearchMatchTotal}` : '0') : ''}</span>
@@ -1430,7 +1473,8 @@ function bindRecordingEvents(): void {
     showSuggestionsPanel = false;
     void runOp('accept_all_suggestions', {});
   });
-  document.getElementById('btn-undo')?.addEventListener('click', () => void runOp('undo', {}));
+  document.getElementById('btn-undo')?.addEventListener('click', () => void runUndoRedo('undo'));
+  document.getElementById('btn-redo')?.addEventListener('click', () => void runUndoRedo('redo'));
   document.getElementById('cb-visa-orig')?.addEventListener('change', (e) => {
     showOriginalText = (e.target as HTMLInputElement).checked;
     render();
@@ -1663,7 +1707,24 @@ function bindTranscriptEvents(): void {
       document.getElementById('ta-cancel')?.addEventListener('click', cancelEditSegment);
       document.getElementById('ta-done')?.addEventListener('click', () => void saveAndClose());
       document.getElementById('ta-split')?.addEventListener('click', () => void doSplit());
-      document.getElementById('ta-merge')?.addEventListener('click', async () => {
+      const mergeBtn = document.getElementById('ta-merge') as HTMLButtonElement | null;
+      const setMergeHighlight = (on: boolean) => {
+        const tid = mergeBtn?.dataset.mergeTarget;
+        if (!tid) return;
+        const targetSpan = document.querySelector<HTMLElement>(`#stycke-lista [data-seg-id="${CSS.escape(tid)}"]`);
+        if (targetSpan) {
+          targetSpan.classList.toggle('merge-target', on);
+          if (mergeBtn?.dataset.mergeNextRow === '1') {
+            targetSpan.closest('.stycke-rad')?.classList.toggle('merge-target-row', on);
+          }
+        }
+      };
+      mergeBtn?.addEventListener('mouseenter', () => setMergeHighlight(true));
+      mergeBtn?.addEventListener('mouseleave', () => setMergeHighlight(false));
+      mergeBtn?.addEventListener('focus', () => setMergeHighlight(true));
+      mergeBtn?.addEventListener('blur', () => setMergeHighlight(false));
+      mergeBtn?.addEventListener('click', async () => {
+        setMergeHighlight(false);
         const idx = snapshot!.segments.findIndex((s) => s.id === seg.id);
         const nxt = snapshot!.segments[idx + 1];
         if (!nxt) return;
@@ -1880,10 +1941,17 @@ document.addEventListener('keydown', (e) => {
   }
   if (inField || view !== 'recording') return;
 
-  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
     if (snapshot && snapshot.my_role !== 'viewer') {
       e.preventDefault();
-      void runOp('undo', {});
+      void runUndoRedo(e.shiftKey ? 'redo' : 'undo');
+    }
+    return;
+  }
+  if (e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'y') {
+    if (snapshot && snapshot.my_role !== 'viewer') {
+      e.preventDefault();
+      void runUndoRedo('redo');
     }
     return;
   }
@@ -1920,7 +1988,20 @@ const OP_LABELS: Record<string, string> = {
   accept_all_suggestions: 'Godkände alla förslag',
   set_review_status: 'Ändrade status',
   undo: 'Ångrade ändring',
+  redo: 'Gjorde om ändring',
 };
+
+function describeHistoryOp(h: HistoryEvent): string {
+  if (h.op_type === 'undo') {
+    const inner = typeof h.before?.undone_op === 'string' ? h.before.undone_op : '';
+    return inner ? `Ångrade: ${OP_LABELS[inner] || inner}` : OP_LABELS.undo;
+  }
+  if (h.op_type === 'redo') {
+    const inner = typeof h.before?.redone_op === 'string' ? h.before.redone_op : '';
+    return inner ? `Gjorde om: ${OP_LABELS[inner] || inner}` : OP_LABELS.redo;
+  }
+  return OP_LABELS[h.op_type] || h.op_type;
+}
 
 function renderHistoryDrawer(): void {
   const drawer = document.getElementById('history-drawer');
@@ -1944,7 +2025,7 @@ function renderHistoryDrawer(): void {
               <div class="hist-row">
                 <div class="hist-tid tabular">${esc(h.created_at.slice(11, 19))}</div>
                 <div>
-                  <div style="font-weight:500">v${h.rev} · ${esc(OP_LABELS[h.op_type] || h.op_type)}</div>
+                  <div style="font-weight:500">v${h.rev} · ${esc(describeHistoryOp(h))}</div>
                   <div style="color:var(--muted);font-size:12px">${esc(h.actor_name)}</div>
                 </div>
               </div>`,

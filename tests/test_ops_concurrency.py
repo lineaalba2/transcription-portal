@@ -199,3 +199,152 @@ def test_merge_speakers_and_stale_assign_conflict(tmp_path: Path):
         )
         assert ar.status_code == 409
         assert ar.json()["detail"]["code"] == "SPEAKER_MERGED"
+
+
+def test_multistep_undo_and_redo_roundtrip_and_branching(tmp_path: Path):
+    app = _make_app(tmp_path)
+    with TestClient(app) as c_own, TestClient(app) as c_ed:
+        h_own = _login(c_own, "dev-owner")
+        h_ed = _login(c_ed, "dev-editor")
+        rec_id = _get_demo_rec_id(c_own)
+
+        def snap():
+            return c_own.get(f"/api/recordings/{rec_id}/snapshot").json()
+
+        def op(client, hdrs, op_type, payload):
+            return client.post(
+                f"/api/recordings/{rec_id}/ops",
+                headers=hdrs,
+                json={"op_type": op_type, "client_op_id": str(uuid.uuid4()), "payload": payload},
+            )
+
+        s0 = snap()
+        assert s0["undo_redo"]["can_undo"] is False
+        assert s0["undo_redo"]["can_redo"] is False
+        seg0 = s0["segments"][0]
+        seg1 = s0["segments"][1]
+        sp0 = s0["speakers"][0]
+        orig_seg0_text = seg0["text"]
+        orig_sp0_name = sp0["name"]
+        orig_seg_count = len(s0["segments"])
+
+        # Steg 1: Redigera text
+        r1 = op(c_own, h_own, "edit_text", {"segment_id": seg0["id"], "expected_rev": seg0["seg_rev"], "text": "Första ändringen."})
+        assert r1.status_code == 200
+        # Steg 2: Döp om talare
+        r2 = op(c_own, h_own, "rename_speaker", {"speaker_id": sp0["id"], "expected_speaker_rev": sp0["speaker_rev"], "name": "Rådman Ekström"})
+        assert r2.status_code == 200
+        # Steg 3: Dela stycke
+        s_mid = snap()
+        cur_seg1 = next(s for s in s_mid["segments"] if s["id"] == seg1["id"])
+        r3 = op(c_own, h_own, "split_segment", {"segment_id": cur_seg1["id"], "expected_rev": cur_seg1["seg_rev"], "cursor_pos": 15})
+        assert r3.status_code == 200
+        # Steg 4: Lägg till ny talare + byt talare på seg0
+        r4 = op(c_own, h_own, "add_speaker", {"name": "Svarandeombud", "role": "Ombud"})
+        assert r4.status_code == 200
+        new_sp_id = r4.json()["after"]["speaker"]["id"]
+        r5 = op(c_own, h_own, "assign_speaker", {"segment_ids": [seg0["id"]], "speaker_id": new_sp_id})
+        assert r5.status_code == 200
+        # Steg 6: Granskningsstatus
+        r6 = op(c_own, h_own, "set_review_status", {"state": "reviewed"})
+        assert r6.status_code == 200
+
+        s_full = snap()
+        assert s_full["undo_redo"]["undo_count"] == 6
+        assert s_full["undo_redo"]["redo_count"] == 0
+        assert len(s_full["segments"]) == orig_seg_count + 1
+        assert s_full["recording"]["review_status"]["state"] == "reviewed"
+
+        # Ångra ALLA 6 steg ett i taget
+        for step in range(6):
+            ru = op(c_own, h_own, "undo", {})
+            assert ru.status_code == 200, f"undo step {step} failed: {ru.text}"
+
+        s_undone = snap()
+        assert s_undone["undo_redo"]["can_undo"] is False
+        assert s_undone["undo_redo"]["undo_count"] == 0
+        assert s_undone["undo_redo"]["can_redo"] is True
+        assert s_undone["undo_redo"]["redo_count"] == 6
+        assert next(s for s in s_undone["segments"] if s["id"] == seg0["id"])["text"] == orig_seg0_text
+        assert next(sp for sp in s_undone["speakers"] if sp["id"] == sp0["id"])["name"] == orig_sp0_name
+        assert len(s_undone["segments"]) == orig_seg_count
+        assert all(sp["id"] != new_sp_id for sp in s_undone["speakers"])
+        assert s_undone["recording"]["review_status"]["state"] == "unreviewed"
+
+        # Gör om ALLA 6 steg ett i taget
+        for step in range(6):
+            rr = op(c_own, h_own, "redo", {})
+            assert rr.status_code == 200, f"redo step {step} failed: {rr.text}"
+
+        s_redone = snap()
+        assert s_redone["undo_redo"]["can_undo"] is True
+        assert s_redone["undo_redo"]["undo_count"] == 6
+        assert s_redone["undo_redo"]["can_redo"] is False
+        assert s_redone["undo_redo"]["redo_count"] == 0
+        assert next(s for s in s_redone["segments"] if s["id"] == seg0["id"])["text"] == "Första ändringen."
+        assert next(s for s in s_redone["segments"] if s["id"] == seg0["id"])["speaker_id"] == new_sp_id
+        assert next(sp for sp in s_redone["speakers"] if sp["id"] == sp0["id"])["name"] == "Rådman Ekström"
+        assert len(s_redone["segments"]) == orig_seg_count + 1
+        assert s_redone["recording"]["review_status"]["state"] == "reviewed"
+
+        # Ångra 2 steg på nytt (ångrar redo-händelser!), gör sen en ny ändring -> rensar redo-stacken
+        assert op(c_own, h_own, "undo", {}).status_code == 200  # ångrar review_status
+        assert op(c_own, h_own, "undo", {}).status_code == 200  # ångrar assign_speaker
+        s_branch_pre = snap()
+        assert s_branch_pre["undo_redo"]["undo_count"] == 4
+        assert s_branch_pre["undo_redo"]["redo_count"] == 2
+
+        cur_seg0 = next(s for s in s_branch_pre["segments"] if s["id"] == seg0["id"])
+        assert op(c_own, h_own, "edit_text", {"segment_id": seg0["id"], "expected_rev": cur_seg0["seg_rev"], "text": "Ny gren."}).status_code == 200
+        s_branch_post = snap()
+        assert s_branch_post["undo_redo"]["can_redo"] is False
+        assert s_branch_post["undo_redo"]["redo_count"] == 0
+        assert s_branch_post["undo_redo"]["undo_count"] == 5
+
+        # Konfliktskydd vid Gör om: ångra "Ny gren.", låt kollega ändra samma segment -> redo ska ge 409 REDO_CONFLICT
+        assert op(c_own, h_own, "undo", {}).status_code == 200
+        cur_seg0_after_undo = next(s for s in snap()["segments"] if s["id"] == seg0["id"])
+        assert op(c_ed, h_ed, "edit_text", {"segment_id": seg0["id"], "expected_rev": cur_seg0_after_undo["seg_rev"], "text": "Kollegans text."}).status_code == 200
+        rc = op(c_own, h_own, "redo", {})
+        assert rc.status_code == 409
+        assert rc.json()["detail"]["code"] == "REDO_CONFLICT"
+
+
+def test_merge_and_delete_undo_redo_roundtrip(tmp_path: Path):
+    app = _make_app(tmp_path)
+    with TestClient(app) as c_own:
+        h_own = _login(c_own, "dev-owner")
+        rec_id = _get_demo_rec_id(c_own)
+
+        def snap():
+            return c_own.get(f"/api/recordings/{rec_id}/snapshot").json()
+
+        def op(op_type, payload):
+            return c_own.post(
+                f"/api/recordings/{rec_id}/ops",
+                headers=h_own,
+                json={"op_type": op_type, "client_op_id": str(uuid.uuid4()), "payload": payload},
+            )
+
+        s0 = snap()
+        orig_count = len(s0["segments"])
+        a, b = s0["segments"][0], s0["segments"][1]
+
+        # Slå ihop A + B -> Ångra -> Gör om -> Ångra
+        assert op("merge_segments", {"segment_a_id": a["id"], "expected_rev_a": a["seg_rev"], "segment_b_id": b["id"], "expected_rev_b": b["seg_rev"]}).status_code == 200
+        assert len(snap()["segments"]) == orig_count - 1
+        assert op("undo", {}).status_code == 200
+        assert len(snap()["segments"]) == orig_count
+        assert op("redo", {}).status_code == 200
+        assert len(snap()["segments"]) == orig_count - 1
+        assert op("undo", {}).status_code == 200
+        assert len(snap()["segments"]) == orig_count
+
+        # Ta bort B -> Ångra -> Gör om
+        cur_b = next(s for s in snap()["segments"] if s["id"] == b["id"])
+        assert op("delete_segment", {"segment_id": cur_b["id"], "expected_rev": cur_b["seg_rev"]}).status_code == 200
+        assert len(snap()["segments"]) == orig_count - 1
+        assert op("undo", {}).status_code == 200
+        assert len(snap()["segments"]) == orig_count
+        assert op("redo", {}).status_code == 200
+        assert len(snap()["segments"]) == orig_count - 1

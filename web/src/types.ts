@@ -131,8 +131,18 @@ export interface CaseSearchMatch {
   text: string;
 }
 
+export interface UndoRedoState {
+  can_undo: boolean;
+  can_redo: boolean;
+  undo_count: number;
+  redo_count: number;
+  next_undo_op: string | null;
+  next_redo_op: string | null;
+}
+
 export interface RecordingSnapshot {
   my_role: 'owner' | 'editor' | 'viewer';
+  undo_redo?: UndoRedoState;
   recording: {
     id: string;
     case_id: string;
