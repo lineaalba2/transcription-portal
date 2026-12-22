@@ -889,7 +889,7 @@ function renderParagraphsHtml(): string {
               <span class="prick ${dotCls}"></span>
               <span class="namn">${esc(p.speaker_name)}</span>
             </button>
-            ${p.speaker_role ? `<span class="talar-roll">${esc(p.speaker_role)}</span>` : ''}
+            ${p.speaker_role && p.speaker_role.toLowerCase() !== p.speaker_name.toLowerCase() ? `<span class="talar-roll">${esc(p.speaker_role)}</span>` : ''}
             <button type="button" class="tid-knapp tabular" data-jump-ms="${p.start_ms}">${esc(tidStr)}</button>
           </div>
           <div class="stycke-hoger"><div class="stycke-text">${segsHtml}</div></div>
@@ -1333,7 +1333,11 @@ async function copyForWord(): Promise<void> {
     `<p style="font-family:Calibri,sans-serif;color:#7a2e1d;font-style:italic;font-size:9.5pt;margin:0 0 10pt">Arbetsutskrift – originalljudet är primärt bevismedel. Kontrollera ordalydelsen mot ljudet före citat. (v${rec.rev} · SHA-256: ${esc(rec.source_sha256)})</p>`,
     ...paragraphs.map((p) => {
       const tid = (p.split_interpolated ? '~' : '') + fmtFullHms(p.start_ms);
-      const lbl = p.speaker_id ? (p.speaker_role ? `${p.speaker_name} (${p.speaker_role})` : p.speaker_name) : '';
+      const lbl = p.speaker_id
+        ? p.speaker_role && p.speaker_role.toLowerCase() !== p.speaker_name.toLowerCase()
+          ? `${p.speaker_name} (${p.speaker_role})`
+          : p.speaker_name
+        : '';
       const txt = p.segments.map((s) => s.text).join(' ');
       if (lbl) {
         return `<p style="font-family:Calibri,sans-serif;margin:8pt 0 2pt"><strong style="color:#173f35">${esc(lbl)}</strong> <span style="color:#5b6472;font-size:9.5pt">[${esc(tid)}]</span></p><p style="font-family:Calibri,sans-serif;margin:0 0 6pt">${esc(txt)}</p>`;

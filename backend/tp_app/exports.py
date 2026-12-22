@@ -62,7 +62,7 @@ def group_paragraphs(segments: list[dict[str, Any]], speakers: list[dict[str, An
 def _speaker_heading_label(name: str, role: str) -> str:
     if not name:
         return ""
-    return f"{name} ({role})" if role else name
+    return f"{name} ({role})" if (role and role.strip().lower() != name.strip().lower()) else name
 
 
 def review_label(rs: dict[str, Any]) -> str:

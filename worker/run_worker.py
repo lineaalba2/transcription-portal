@@ -100,7 +100,43 @@ def _decode_pcm16k(src: Path, wav_out: Path) -> Any:
     return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
 
 
-def _split_words_to_segments(raw_segments: list[dict[str, Any]], duration_ms: int) -> list[dict[str, Any]]:
+def _pick_speaker_for_span(s_ms: int, e_ms: int, intervals: list[dict[str, int]]) -> int | None:
+    """Välj talare för ett tidsintervall via störst överlapp, annars närmaste inom 600 ms."""
+    if not intervals:
+        return None
+    overlaps: dict[int, int] = {}
+    for iv in intervals:
+        ov = min(e_ms, iv["end_ms"]) - max(s_ms, iv["start_ms"])
+        if ov > 0:
+            overlaps[iv["spk"]] = overlaps.get(iv["spk"], 0) + ov
+    if overlaps:
+        return max(overlaps, key=lambda k: overlaps[k])
+    mid = (s_ms + e_ms) // 2
+    best_dist = 601
+    chosen: int | None = None
+    for iv in intervals:
+        if iv["start_ms"] <= mid <= iv["end_ms"]:
+            dist = 0
+        else:
+            dist = min(abs(mid - iv["start_ms"]), abs(mid - iv["end_ms"]))
+        if dist < best_dist:
+            best_dist = dist
+            chosen = iv["spk"]
+    return chosen
+
+
+def _split_words_to_segments(
+    raw_segments: list[dict[str, Any]],
+    duration_ms: int,
+    diar_intervals: list[dict[str, int]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Delar upp ord till naturliga segment MED talarmedvetna gränser.
+
+    1. Bygger atomära meningar/yttranden (inkl. korta 1-ordsmeningar som "Varsågod.", "Ja.", "Nej.").
+    2. Matchar varje atomär mening mot diariseringsintervallen innan hopslagning.
+    3. Slår ihop korta intilliggande meningar ENDAST när de tillhör samma talare – så
+       snabba talarbyten ("Varsågod." -> nästa talares fråga) aldrig blandas i samma stycke.
+    """
     words: list[dict[str, Any]] = []
     for seg in raw_segments:
         if seg.get("words"):
@@ -108,26 +144,27 @@ def _split_words_to_segments(raw_segments: list[dict[str, Any]], duration_ms: in
         elif seg.get("text", "").strip():
             words.append({"start": float(seg["start"]), "end": float(seg["end"]), "word": " " + seg["text"].strip()})
     if not words:
-        return []
+        return [], []
 
-    out: list[dict[str, Any]] = []
+    intervals = diar_intervals or []
+
+    # Steg 1: Atomära meningar/fraser (klipp alltid vid .?! även för 1-ordsmeningar som "Varsågod.")
+    clauses: list[dict[str, Any]] = []
     buf: list[dict[str, Any]] = []
 
-    def flush() -> None:
+    def flush_clause() -> None:
         nonlocal buf
         if not buf:
             return
         txt = _clean_text("".join(w["word"] for w in buf))
         if txt:
             s_ms = max(0, round(float(buf[0]["start"]) * 1000))
-            e_ms = max(s_ms + 100, round(float(buf[-1]["end"]) * 1000))
+            e_ms = max(s_ms + 80, round(float(buf[-1]["end"]) * 1000))
             if duration_ms > 0:
-                s_ms = min(s_ms, max(0, duration_ms - 100))
+                s_ms = min(s_ms, max(0, duration_ms - 80))
                 e_ms = min(max(e_ms, s_ms + 50), duration_ms)
-            if out and s_ms < out[-1]["start_ms"]:
-                s_ms = out[-1]["start_ms"]
-                e_ms = max(e_ms, s_ms + 50)
-            out.append({"start_ms": s_ms, "end_ms": e_ms, "text": txt, "speaker_id": None})
+            spk = _pick_speaker_for_span(s_ms, e_ms, intervals) if intervals else None
+            clauses.append({"start_ms": s_ms, "end_ms": e_ms, "text": txt, "word_count": len(buf), "spk": spk})
         buf = []
 
     for w in words:
@@ -136,15 +173,55 @@ def _split_words_to_segments(raw_segments: list[dict[str, Any]], duration_ms: in
         if buf:
             gap = float(w["start"]) - float(buf[-1]["end"])
             dur = float(w["end"]) - float(buf[0]["start"])
-            if gap >= 0.85 or dur >= 16.0 or len(buf) >= 38:
-                flush()
+            if gap >= 0.75 or dur >= 16.0 or len(buf) >= 38:
+                flush_clause()
+            elif intervals and gap >= 0.15:
+                prev_spk = _pick_speaker_for_span(round(float(buf[-1]["start"]) * 1000), round(float(buf[-1]["end"]) * 1000), intervals)
+                next_spk = _pick_speaker_for_span(round(float(w["start"]) * 1000), round(float(w["end"]) * 1000), intervals)
+                if prev_spk is not None and next_spk is not None and prev_spk != next_spk:
+                    flush_clause()
         buf.append(w)
         tok = str(w["word"]).strip()
         if tok and tok[-1] in ".?!" and not tok.endswith("..."):
-            if len(buf) >= 3 or (float(w["end"]) - float(buf[0]["start"])) >= 2.2:
-                flush()
-    flush()
-    return out
+            flush_clause()
+    flush_clause()
+
+    # Steg 2: Slå ihop intilliggande korta meningar ENDAST om talaren är densamma
+    merged: list[dict[str, Any]] = []
+    for cl in clauses:
+        if merged:
+            prev = merged[-1]
+            same_spk = prev["spk"] == cl["spk"]
+            gap_ms = cl["start_ms"] - prev["end_ms"]
+            combined_dur_ms = cl["end_ms"] - prev["start_ms"]
+            combined_words = prev["word_count"] + cl["word_count"]
+            if same_spk and gap_ms < 850 and combined_dur_ms <= 14_000 and combined_words <= 34:
+                prev["text"] = f"{prev['text']} {cl['text']}".strip()
+                prev["end_ms"] = max(prev["end_ms"], cl["end_ms"])
+                prev["word_count"] = combined_words
+                continue
+        if merged and cl["start_ms"] < merged[-1]["start_ms"]:
+            cl["start_ms"] = merged[-1]["start_ms"]
+            cl["end_ms"] = max(cl["end_ms"], cl["start_ms"] + 50)
+        merged.append(dict(cl))
+
+    # Steg 3: Bygg talarlista i ordning av första framträdande
+    seen: dict[int, str] = {}
+    speakers: list[dict[str, Any]] = []
+    out_segments: list[dict[str, Any]] = []
+    for m in merged:
+        spk_id: str | None = None
+        if m["spk"] is not None:
+            raw_spk = int(m["spk"])
+            if raw_spk not in seen:
+                idx = len(speakers)
+                sid = f"diar-{idx + 1}"
+                seen[raw_spk] = sid
+                speakers.append({"id": sid, "name": f"Talare {idx + 1}", "role": "", "color_idx": idx % 8, "source": "diarization"})
+            spk_id = seen[raw_spk]
+        out_segments.append({"start_ms": m["start_ms"], "end_ms": m["end_ms"], "text": m["text"], "speaker_id": spk_id})
+
+    return out_segments, speakers
 
 
 def _get_whisper_model(model_ref: str, device: str, compute_type: str, cpu_threads: int) -> tuple[Any, str, str]:
@@ -167,17 +244,21 @@ def _get_whisper_model(model_ref: str, device: str, compute_type: str, cpu_threa
 
 def _get_diarizer(diar_dir: Path) -> Any | None:
     seg_model = diar_dir / "sherpa-onnx-pyannote-segmentation-3-0" / "model.onnx"
-    emb_model = diar_dir / "wespeaker_en_voxceleb_resnet34.onnx"
+    titanet = diar_dir / "nemo_en_titanet_large.onnx"
+    wespeaker = diar_dir / "wespeaker_en_voxceleb_resnet34.onnx"
+    emb_model = titanet if titanet.is_file() else wespeaker
     if not (seg_model.is_file() and emb_model.is_file()):
         log.warning("Diariseringsmodeller saknas i %s – hoppar över talaruppdelning.", diar_dir)
         return None
-    cache_key = str(diar_dir.resolve())
+    cache_key = f"{diar_dir.resolve()}::{emb_model.name}"
     if cache_key in _DIAR_CACHE:
         return _DIAR_CACHE[cache_key]
     import sherpa_onnx
 
-    onnx_threads = max(1, min(8, os.cpu_count() or 4))
-    diar_threshold = float(os.environ.get("TP_DIAR_THRESHOLD", "0.75"))
+    onnx_threads = int(os.environ.get("TP_DIAR_THREADS", str(max(1, min(12, os.cpu_count() or 4)))))
+    default_thr = "0.78" if emb_model.name == titanet.name else "0.75"
+    diar_threshold = float(os.environ.get("TP_DIAR_THRESHOLD", default_thr))
+    log.info("Laddar diarisering (%s, threshold=%.2f, threads=%d)", emb_model.name, diar_threshold, onnx_threads)
     cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
         segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
             pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(seg_model)),
@@ -198,8 +279,8 @@ def _get_diarizer(diar_dir: Path) -> Any | None:
     return sd
 
 
-def _run_diarization(wav_path: Path, segments: list[dict[str, Any]], diar_dir: Path) -> list[dict[str, Any]]:
-    """Kör 100 % lokal sherpa-onnx-diarisering med max överlapp + 600 ms närhetsfallback."""
+def _extract_diarization_intervals(wav_path: Path, diar_dir: Path) -> list[dict[str, int]]:
+    """Kör 100 % lokal sherpa-onnx-diarisering och returnerar tidsstämplade röstintervall."""
     try:
         sd = _get_diarizer(diar_dir)
         if sd is None:
@@ -212,7 +293,7 @@ def _run_diarization(wav_path: Path, segments: list[dict[str, Any]], diar_dir: P
         if hasattr(sd, "sample_rate") and sr != sd.sample_rate:
             raise RuntimeError(f"Fel samplingsfrekvens för diarisering: {sr} != {sd.sample_rate}")
         samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-        intervals = [
+        return [
             {"start_ms": int(round(s.start * 1000)), "end_ms": int(round(s.end * 1000)), "spk": int(s.speaker)}
             for s in sd.process(samples).sort_by_start_time()
             if s.end > s.start
@@ -220,37 +301,6 @@ def _run_diarization(wav_path: Path, segments: list[dict[str, Any]], diar_dir: P
     except Exception as err:
         log.warning("Diarisering misslyckades (fortsätter utan talare): %s", err)
         return []
-
-    seen: dict[int, str] = {}
-    speakers: list[dict[str, Any]] = []
-    for seg in segments:
-        s0, s1 = seg["start_ms"], seg["end_ms"]
-        overlaps: dict[int, int] = {}
-        for iv in intervals:
-            ov = min(s1, iv["end_ms"]) - max(s0, iv["start_ms"])
-            if ov > 0:
-                overlaps[iv["spk"]] = overlaps.get(iv["spk"], 0) + ov
-        chosen = max(overlaps, key=lambda k: overlaps[k]) if overlaps else None
-        if chosen is None and intervals:
-            # 600 ms närhetsfallback (fångar korta "Ja." / "Nej." i pyannote-glapp, precis som i skillen)
-            mid = (s0 + s1) // 2
-            best_dist = 601
-            for iv in intervals:
-                if iv["start_ms"] <= mid <= iv["end_ms"]:
-                    dist = 0
-                else:
-                    dist = min(abs(mid - iv["start_ms"]), abs(mid - iv["end_ms"]))
-                if dist < best_dist:
-                    best_dist = dist
-                    chosen = iv["spk"]
-        if chosen is not None:
-            if chosen not in seen:
-                idx = len(speakers)
-                spk_id = f"diar-{idx + 1}"
-                seen[chosen] = spk_id
-                speakers.append({"id": spk_id, "name": f"Talare {idx + 1}", "role": "", "color_idx": idx % 8, "source": "diarization"})
-            seg["speaker_id"] = seen[chosen]
-    return speakers
 
 
 def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: dict[str, Any]) -> None:
@@ -363,16 +413,17 @@ def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: d
 
             if cancelled.is_set():
                 raise _JobCancelled()
-            segments = _split_words_to_segments(raw_segments, duration_ms)
-            if not segments:
-                raise RuntimeError("Transkriberingen gav inga talade segment.")
 
-            # 3. Lokal röst-diarisering (sherpa-onnx)
+            # 3. Lokal röst-diarisering (sherpa-onnx) + menings-/ordnivå-matchning så korta
+            #    talarbyten (t.ex. "Varsågod." -> nästa talares fråga) hamnar på rätt talare.
             report("diarizing", 90, "Identifierar talare lokalt…")
             diar_dir = Path(os.environ.get("TP_DIAR_MODEL_DIR", str(Path.home() / ".cache" / "transkriptportal" / "diarisering")))
-            speakers = _run_diarization(wav_path, segments, diar_dir)
+            diar_intervals = _extract_diarization_intervals(wav_path, diar_dir)
             if cancelled.is_set():
                 raise _JobCancelled()
+            segments, speakers = _split_words_to_segments(raw_segments, duration_ms, diar_intervals)
+            if not segments:
+                raise RuntimeError("Transkriberingen gav inga talade segment.")
 
         # Skicka färdigt resultat till API (temp WAV raderas automatiskt av TemporaryDirectory)
         rel_playback = str(playback_path.relative_to(storage_dir))

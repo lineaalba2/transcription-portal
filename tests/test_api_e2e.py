@@ -397,3 +397,44 @@ def test_heuristic_speaker_identification_works_even_without_llm():
     assert by_id2["x1"]["name"] == "Ordförande"
     assert by_id2["x2"]["name"] == "Advokat Jean-Louis"
     assert by_id2["x3"]["name"] == "Alexander Juhlin"
+
+
+def test_sentence_level_diarization_keeps_short_varsagod_on_chair():
+    worker_dir = str(Path(__file__).resolve().parents[1] / "worker")
+    if worker_dir not in sys.path:
+        sys.path.insert(0, worker_dir)
+    from run_worker import _split_words_to_segments
+
+    raw_segments = [
+        {
+            "start": 1.0,
+            "end": 12.0,
+            "text": "Lämnar ordet till advokat Jean-Louis. Varsågod. Jag tänkte först fråga lite om din roll.",
+            "words": [
+                {"start": 1.0, "end": 1.6, "word": " Lämnar"},
+                {"start": 1.6, "end": 2.2, "word": " ordet"},
+                {"start": 2.2, "end": 2.6, "word": " till"},
+                {"start": 2.6, "end": 3.4, "word": " advokat"},
+                {"start": 3.4, "end": 4.4, "word": " Jean-Louis."},
+                {"start": 5.8, "end": 6.5, "word": " Varsågod."},
+                {"start": 6.8, "end": 7.2, "word": " Jag"},
+                {"start": 7.2, "end": 7.8, "word": " tänkte"},
+                {"start": 7.8, "end": 8.4, "word": " först"},
+                {"start": 8.4, "end": 9.1, "word": " fråga"},
+                {"start": 9.1, "end": 9.6, "word": " lite"},
+                {"start": 9.6, "end": 10.0, "word": " om"},
+                {"start": 10.0, "end": 10.5, "word": " din"},
+                {"start": 10.5, "end": 11.2, "word": " roll."},
+            ],
+        }
+    ]
+    intervals = [
+        {"start_ms": 1000, "end_ms": 6600, "spk": 0},   # Ordförande inkl. "Varsågod."
+        {"start_ms": 6700, "end_ms": 12000, "spk": 1},  # Advokat Jean-Louis
+    ]
+    segs, spks = _split_words_to_segments(raw_segments, 12000, intervals)
+    assert len(spks) == 2
+    assert len(segs) == 3
+    assert segs[0]["speaker_id"] == "diar-1"
+    assert segs[1]["speaker_id"] == "diar-1" and segs[1]["text"] == "Varsågod."
+    assert segs[2]["speaker_id"] == "diar-2" and segs[2]["text"].startswith("Jag tänkte först fråga")
