@@ -345,3 +345,77 @@ def test_foynet_microsoft_sso_security_and_directory_sync(tmp_path):
         )
         r_cases_after = client.get("/api/cases", cookies={"tp_session": sess_val})
         assert r_cases_after.status_code in (401, 403)
+
+
+def test_same_origin_logout_from_foynet(tmp_path):
+    """Same-origin federated logout from Foynet revokes session without portal CSRF token, while blocking cross-origin."""
+    cfg = Settings(
+        env="test",
+        base_url="https://www.foynet.se/transkribering",
+        database_url=f"sqlite:///{tmp_path / 'tp.db'}",
+        storage_dir=tmp_path / "storage",
+        session_secret="c" * 40,
+        worker_token="d" * 40,
+        dev_auth=True,
+        entra_tenant_id="",
+        entra_client_id="",
+        entra_client_secret="",
+        entra_allowed_group_id="",
+        foynet_jwt_secret_file="",
+        foynet_directory_file="",
+        foynet_sso_login_url="",
+        allowed_email_domains=("demo.local",),
+        use_x_accel_redirect=False,
+        x_accel_prefix="/internal-audio",
+        local_ai_base_url="",
+        local_ai_token="",
+        local_ai_model="",
+        max_upload_bytes=1024 * 1024,
+        cookie_secure=False,
+        seed_demo_on_startup=False,
+    )
+    app = create_app(cfg)
+    with TestClient(app, base_url="https://www.foynet.se") as client:
+        r_login = client.post("/api/auth/dev-login", json={"user_id": "dev-owner"})
+        assert r_login.status_code == 200
+        prefix = f"{cfg.cookie_name}="
+        sess_hdr = [h for h in r_login.headers.get_list("set-cookie") if h.startswith(prefix)]
+        assert sess_hdr
+        sess_val = sess_hdr[0].split(prefix, 1)[1].split(";", 1)[0]
+        assert client.get("/api/auth/me", cookies={cfg.cookie_name: sess_val}).json()["authenticated"] is True
+
+        # Cross-origin attempt is blocked with 403 and session stays active
+        r_evil = client.post(
+            "/api/auth/logout",
+            cookies={cfg.cookie_name: sess_val},
+            headers={
+                "X-TP-Same-Origin-Logout": "1",
+                "Origin": "https://evil.example",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        assert r_evil.status_code == 403
+        assert client.get("/api/auth/me", cookies={cfg.cookie_name: sess_val}).json()["authenticated"] is True
+
+        # Missing Origin is blocked with 403
+        r_no_origin = client.post(
+            "/api/auth/logout",
+            cookies={cfg.cookie_name: sess_val},
+            headers={"X-TP-Same-Origin-Logout": "1"},
+        )
+        assert r_no_origin.status_code == 403
+        assert client.get("/api/auth/me", cookies={cfg.cookie_name: sess_val}).json()["authenticated"] is True
+
+        # Strict same-origin logout from Foynet succeeds and revokes session
+        r_ok = client.post(
+            "/api/auth/logout",
+            cookies={cfg.cookie_name: sess_val},
+            headers={
+                "X-TP-Same-Origin-Logout": "1",
+                "Origin": "https://www.foynet.se",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json() == {"ok": True}
+        assert client.get("/api/auth/me", cookies={cfg.cookie_name: sess_val}).json()["authenticated"] is False

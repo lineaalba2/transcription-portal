@@ -255,6 +255,20 @@ def verify_csrf_and_origin(request: Request, settings: Settings, session: dict[s
         raise HTTPException(status_code=403, detail="Ogiltig CSRF-token.")
 
 
+def verify_same_origin_logout(request: Request, settings: Settings) -> None:
+    """Strict same-origin validation for federated logout triggered by Foynet on the same origin."""
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        raise HTTPException(status_code=403, detail="Saknar Origin-huvud för same-origin utloggning.")
+    expected = urllib.parse.urlparse(settings.base_url)
+    got = urllib.parse.urlparse(origin)
+    if (got.scheme, got.netloc) != (expected.scheme, expected.netloc):
+        raise HTTPException(status_code=403, detail="Ogiltigt Origin-huvud.")
+    sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch and sec_fetch != "same-origin":
+        raise HTTPException(status_code=403, detail="Cross-site anrop blockerat.")
+
+
 def start_entra_oidc(settings: Settings, response: Response) -> str:
     if not (settings.entra_tenant_id and settings.entra_client_id):
         raise HTTPException(status_code=503, detail="Entra ID OIDC är inte konfigurerat.")

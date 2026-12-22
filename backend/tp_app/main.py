@@ -35,6 +35,7 @@ from .auth import (
     start_foynet_microsoft_sso,
     sync_foynet_directory,
     verify_csrf_and_origin,
+    verify_same_origin_logout,
 )
 from .config import Settings, load_settings
 from .db import Database, new_uuid7, utcnow_iso
@@ -268,19 +269,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/auth/logout")
     def auth_logout(request: Request, response: Response):
+        same_origin_logout = (request.headers.get("x-tp-same-origin-logout") or "").strip() == "1"
+        if same_origin_logout:
+            verify_same_origin_logout(request, cfg)
         sid = request.cookies.get(cfg.cookie_name)
         if sid:
-            # Verifiera CSRF när aktiv session finns (förhindrar cross-site tvångsutloggning)
+            # Verify CSRF for normal portal logout, or strict same-origin headers for federated Foynet logout
             try:
                 user, sess = get_current_session(request, db, cfg)
-                verify_csrf_and_origin(request, cfg, sess)
+                if not same_origin_logout:
+                    verify_csrf_and_origin(request, cfg, sess)
             except HTTPException as exc:
                 if exc.status_code == 403:
                     raise
                 user = None
             with db.transaction(write=True) as cur:
                 if user:
-                    log_security_event(cur, action="logout", actor_id=user["id"], actor_name=user["display_name"])
+                    log_security_event(
+                        cur,
+                        action="logout",
+                        actor_id=user["id"],
+                        actor_name=user["display_name"],
+                        detail={"source": "foynet_same_origin"} if same_origin_logout else None,
+                    )
                 cur.execute("DELETE FROM sessions WHERE id = %s", (sid,))
         clear_session_cookie(response, cfg)
         return {"ok": True}
