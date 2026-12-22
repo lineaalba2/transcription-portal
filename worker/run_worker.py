@@ -173,9 +173,12 @@ def _split_words_to_segments(
         if buf:
             gap = float(w["start"]) - float(buf[-1]["end"])
             dur = float(w["end"]) - float(buf[0]["start"])
-            if gap >= 0.75 or dur >= 16.0 or len(buf) >= 38:
+            next_tok = str(w["word"]).strip()
+            starts_new_sentence = bool(next_tok and next_tok[0].isupper())
+            pause_limit = 0.75 if starts_new_sentence else 1.50
+            if gap >= pause_limit or dur >= 16.0 or len(buf) >= 38:
                 flush_clause()
-            elif intervals and gap >= 0.15:
+            elif intervals and gap >= 0.30 and starts_new_sentence:
                 prev_spk = _pick_speaker_for_span(round(float(buf[-1]["start"]) * 1000), round(float(buf[-1]["end"]) * 1000), intervals)
                 next_spk = _pick_speaker_for_span(round(float(w["start"]) * 1000), round(float(w["end"]) * 1000), intervals)
                 if prev_spk is not None and next_spk is not None and prev_spk != next_spk:

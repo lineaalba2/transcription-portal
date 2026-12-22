@@ -438,3 +438,44 @@ def test_sentence_level_diarization_keeps_short_varsagod_on_chair():
     assert segs[0]["speaker_id"] == "diar-1"
     assert segs[1]["speaker_id"] == "diar-1" and segs[1]["text"] == "Varsågod."
     assert segs[2]["speaker_id"] == "diar-2" and segs[2]["text"].startswith("Jag tänkte först fråga")
+
+
+def test_diarization_never_splits_mid_sentence_before_lowercase_word():
+    worker_dir = str(Path(__file__).resolve().parents[1] / "worker")
+    if worker_dir not in sys.path:
+        sys.path.insert(0, worker_dir)
+    from run_worker import _split_words_to_segments
+
+    raw_segments = [
+        {
+            "start": 30.0,
+            "end": 36.0,
+            "text": "Er dialog i entreprenaden? Till att börja med, FLVVS är en entreprenör.",
+            "words": [
+                {"start": 30.0, "end": 30.3, "word": " Er"},
+                {"start": 30.3, "end": 30.9, "word": " dialog"},
+                {"start": 30.9, "end": 31.1, "word": " i"},
+                {"start": 31.3, "end": 32.0, "word": " entreprenaden?"},
+                {"start": 32.3, "end": 32.6, "word": " Till"},
+                {"start": 32.6, "end": 32.8, "word": " att"},
+                {"start": 32.8, "end": 33.2, "word": " börja"},
+                {"start": 33.2, "end": 33.5, "word": " med,"},
+                {"start": 33.6, "end": 34.4, "word": " FLVVS"},
+                {"start": 34.4, "end": 34.6, "word": " är"},
+                {"start": 34.6, "end": 34.8, "word": " en"},
+                {"start": 34.8, "end": 35.6, "word": " entreprenör."},
+            ],
+        }
+    ]
+    # Pyannote lägger talarbytet 0,2 s för tidigt (mitt över sista ordet "entreprenaden?")
+    intervals = [
+        {"start_ms": 30000, "end_ms": 31400, "spk": 0},  # Ombud
+        {"start_ms": 31400, "end_ms": 36000, "spk": 1},  # Daniel Carman
+    ]
+    segs, spks = _split_words_to_segments(raw_segments, 36000, intervals)
+    assert len(spks) == 2
+    assert len(segs) == 2
+    assert segs[0]["speaker_id"] == "diar-1"
+    assert segs[0]["text"] == "Er dialog i entreprenaden?"
+    assert segs[1]["speaker_id"] == "diar-2"
+    assert segs[1]["text"].startswith("Till att börja med")
