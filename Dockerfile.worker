@@ -1,7 +1,8 @@
 # Sandlådad ML-transkriberingsworker (körs på Docker --internal nätverk med 0 internetegress)
 FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    LD_LIBRARY_PATH="/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib"
 
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
@@ -13,7 +14,9 @@ RUN pip install --no-cache-dir \
     "httpx>=0.28.0" \
     "numpy>=1.26.0" \
     "faster-whisper>=1.1.0" \
-    "sherpa-onnx>=1.10.0"
+    "sherpa-onnx>=1.10.0" \
+    "nvidia-cublas-cu12>=12.4.0,<13" \
+    "nvidia-cudnn-cu12>=9.0.0,<10"
 
 COPY worker/run_worker.py ./run_worker.py
 RUN chown -R tpworker:tpdata /worker

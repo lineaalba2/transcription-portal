@@ -51,6 +51,7 @@ export interface RecordingSummary {
   recording_part: string;
   sort_order?: number;
   original_filename: string;
+  file_size_bytes?: number | null;
   duration_ms: number;
   status: string;
   progress_pct: number;

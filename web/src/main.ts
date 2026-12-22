@@ -719,6 +719,17 @@ function renderCasesScreen(): string {
     </main>`;
 }
 
+function fmtBytes(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${Math.round(kb)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(mb >= 100 ? 0 : 1).replace('.', ',')} MB`;
+  const gb = mb / 1024;
+  return `${gb.toFixed(2).replace('.', ',')} GB`;
+}
+
 function renderCaseScreen(): string {
   if (!activeCaseDetail) return '';
   const c = activeCaseDetail.case;
@@ -751,7 +762,10 @@ function renderCaseScreen(): string {
         const isReady = r.status === 'ready';
         const pillCls = r.review_state === 'reviewed' ? ' reviewed' : r.review_state === 'unreviewed' && isReady ? ' attention' : '';
         const pillText = isReady ? reviewLabelShort(r.review_state) : r.progress_label || r.status;
-        const sub = isReady ? `${fmtHms(r.duration_ms)} · v${r.rev}` : r.original_filename;
+        const sizeStr = fmtBytes(r.file_size_bytes);
+        const sub = isReady
+          ? [fmtHms(r.duration_ms), sizeStr, `v${r.rev}`].filter(Boolean).join(' · ')
+          : [r.original_filename, sizeStr].filter(Boolean).join(' · ');
         return `
           <button type="button" class="list-row" data-open-rec="${esc(r.id)}">
             <div class="list-row-main">

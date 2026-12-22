@@ -389,15 +389,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=404, detail="Ärendet hittades inte.")
             recs = cur.fetchall(
                 """
-                SELECT id, slug, title, person, role, recording_part, sort_order, original_filename,
-                       duration_ms, status, progress_pct, progress_label, error_message,
-                       review_state, rev, created_at, updated_at
-                FROM recordings
-                WHERE case_id = %s AND archived_at IS NULL
-                ORDER BY sort_order ASC, created_at ASC
+                SELECT r.id, r.slug, r.title, r.person, r.role, r.recording_part, r.sort_order,
+                       r.original_filename, r.original_relpath, r.duration_ms, r.status,
+                       r.progress_pct, r.progress_label, r.error_message,
+                       r.review_state, r.rev, r.created_at, r.updated_at,
+                       (SELECT u.total_size FROM uploads u WHERE u.recording_id = r.id ORDER BY u.created_at DESC LIMIT 1) AS upload_size
+                FROM recordings r
+                WHERE r.case_id = %s AND r.archived_at IS NULL
+                ORDER BY r.sort_order ASC, r.created_at ASC
                 """,
                 (case_id,),
             )
+            for rec_row in recs:
+                rel = str(rec_row.pop("original_relpath", "") or "")
+                up_sz = rec_row.pop("upload_size", None)
+                size_bytes: int | None = int(up_sz) if up_sz else None
+                if rel:
+                    p = (cfg.storage_dir / rel).resolve()
+                    if p.is_file() and p.is_relative_to(cfg.storage_dir):
+                        try:
+                            size_bytes = p.stat().st_size
+                        except OSError:
+                            pass
+                rec_row["file_size_bytes"] = size_bytes
             members = cur.fetchall(
                 """
                 SELECT u.id, u.email, u.display_name, cm.role, cm.created_at
@@ -1146,6 +1160,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         assets_dir = STATIC_DIR / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/favicon.png")
+        @app.get("/favicon.ico")
+        def favicon():
+            fav = STATIC_DIR / "favicon.png"
+            if fav.is_file():
+                return FileResponse(fav, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+            raise HTTPException(status_code=404, detail="Not found")
 
         @app.get("/{full_path:path}")
         def spa_fallback(full_path: str):

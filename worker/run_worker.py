@@ -152,7 +152,9 @@ def _get_whisper_model(model_ref: str, device: str, compute_type: str, cpu_threa
     try:
         model = WhisperModel(model_ref, device=device, compute_type=compute_type, cpu_threads=cpu_threads)
         actual_dev, actual_ct = device, compute_type
-    except Exception:
+        log.info("Laddade Whisper (%s) på %s (%s)", model_ref, actual_dev, actual_ct)
+    except Exception as err:
+        log.warning("Kunde inte ladda Whisper på %s (%s): %s – faller tillbaka till cpu (int8)", device, compute_type, err)
         actual_dev, actual_ct = "cpu", "int8"
         model = WhisperModel(model_ref, device=actual_dev, compute_type=actual_ct, cpu_threads=cpu_threads)
     _WHISPER_CACHE[key] = (model, actual_dev, actual_ct)
@@ -300,7 +302,7 @@ def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: d
         device = os.environ.get("TP_WHISPER_DEVICE", "auto").strip()
         if device == "auto":
             device = "mps" if (platform.system() == "Darwin" and platform.machine() == "arm64") else "cpu"
-        compute_type = "float16" if device in ("mps", "cuda") else "int8"
+        compute_type = os.environ.get("TP_COMPUTE_TYPE", "").strip() or ("float16" if device in ("mps", "cuda") else "int8")
         cpu_threads = int(os.environ.get("TP_CPU_THREADS", str(max(1, min(8, os.cpu_count() or 4)))))
 
         report("transcribing", 15, f"Laddar {model_id}…")
@@ -317,7 +319,7 @@ def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: d
                 "language": lang if lang != "auto" else None,
                 "beam_size": 5,
                 "vad_filter": True,
-                "vad_parameters": {"min_silence_duration_ms": 500},
+                "vad_parameters": {"min_silence_duration_ms": 500, "speech_pad_ms": 300},
                 "word_timestamps": True,
                 "condition_on_previous_text": False,
             }

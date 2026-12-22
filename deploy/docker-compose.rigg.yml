@@ -23,6 +23,17 @@ services:
   worker:
     container_name: tp-worker
     security_opt: !reset []
+    # Dedikerad åtkomst till RTX 4090 GPU 0 (16,2 GB ledigt VRAM; kb-whisper-large float16 använder ~3,1 GB)
+    environment:
+      TP_WHISPER_DEVICE: cuda
+      TP_COMPUTE_TYPE: float16
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
 
 networks:
   foynet-web:
