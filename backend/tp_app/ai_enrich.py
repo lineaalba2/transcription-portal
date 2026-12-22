@@ -123,13 +123,13 @@ async def identify_speakers_with_local_ai(
 
     prompt = (
         "Du identifierar talare i en svensk inspelning (t.ex. domstolsförhör eller möte) utifrån utskriften.\n"
-        "Svara ENDAST med giltig JSON i exakt detta format:\n"
-        '{"speakers": [{"id": "<exakt speaker-id>", "name": "<namn eller tydlig roll>", "role": "<valfri kort roll eller tom sträng>", "confidence": "high|medium|low", "evidence": "<kort stöd från texten>"}]}\n\n'
+        "Svara ENDAST med giltig JSON i exakt detta format (använd inga citattecken inuti textvärden):\n"
+        '{"speakers": [{"id": "<exakt speaker-id>", "name": "<namn eller tydlig roll>", "role": "<valfri kort roll eller tom sträng>", "confidence": "high|medium|low"}]}\n\n'
         "STRIKTA REGLER:\n"
-        "1. Sätt confidence=\"high\" BARA när det finns tydligt stöd i vad som sägs i utskriften (t.ex. presentation, tilltal, ordförandefraser som 'Vi sätter igång en inspelning'/'Lämnar ordet till…'/'Sanningsförsäkran gäller') eller tydlig koppling till förhörspersonen i filnamnet.\n"
-        "2. Den som leder förhöret (öppnar inspelningen, påminner om sanningsförsäkran, lämnar ordet, avslutar) ska heta 'Ordförande' (eller sitt riktiga namn med role='Ordförande' om namnet sägs tydligt).\n"
-        "3. När ordföranden lämnar ordet till ett namngivet ombud (t.ex. 'Lämnar ordet till advokat Jean-Louis') och nästa talare direkt ställer frågor, namnge den talaren med det namnet (t.ex. 'Advokat Jean-Louis'). Gissa INTE vilken sida ombudet företräder om det inte sägs rakt ut.\n"
-        "4. Den som besvarar förhörsfrågorna om sin roll/sitt bolag/sina iakttagelser och motsvarar förhörspersonen i filnamnet ska få förhörspersonens namn (och roll från filnamnet, t.ex. 'Ställföreträdare' eller 'Vittne').\n"
+        "1. Sätt confidence=\"high\" BARA när det finns tydligt stöd i vad som sägs i utskriften (t.ex. presentation, tilltal, ordförandefraser som Vi sätter igång en inspelning / Lämnar ordet till / Sanningsförsäkran gäller) eller tydlig koppling till förhörspersonen i filnamnet.\n"
+        "2. Den som leder förhöret (öppnar inspelningen, påminner om sanningsförsäkran, lämnar ordet, avslutar) ska heta Ordförande (eller sitt riktiga namn med role=Ordförande om namnet sägs tydligt).\n"
+        "3. När ordföranden lämnar ordet till ett namngivet ombud (t.ex. Lämnar ordet till advokat Jean-Louis) och nästa talare direkt ställer frågor, namnge den talaren med det namnet (t.ex. Advokat Jean-Louis). Gissa INTE vilken sida ombudet företräder om det inte sägs rakt ut.\n"
+        "4. Den som besvarar förhörsfrågorna om sin roll/sitt bolag/sina iakttagelser och motsvarar förhörspersonen i filnamnet ska få förhörspersonens namn (och roll från filnamnet, t.ex. Ställföreträdare eller Vittne).\n"
         "5. Gissa ALDRIG. Om en talare inte går att identifiera säkert, utelämna den eller sätt confidence=\"low\".\n"
         "6. Sätt aldrig samma namn på två olika speaker-id:n.\n\n"
         + "\n".join(meta_parts)
@@ -140,7 +140,7 @@ async def identify_speakers_with_local_ai(
     endpoint = f"{settings.local_ai_base_url}/chat/completions"
 
     try:
-        async with httpx.AsyncClient(timeout=25.0) as client:
+        async with httpx.AsyncClient(timeout=30.0) as client:
             r = await client.post(
                 endpoint,
                 headers=headers,
@@ -148,6 +148,7 @@ async def identify_speakers_with_local_ai(
                     "model": settings.local_ai_model,
                     "temperature": 0.0,
                     "max_tokens": 2048,
+                    "response_format": {"type": "json_object"},
                     "messages": [{"role": "user", "content": prompt}],
                 },
             )
@@ -242,6 +243,7 @@ async def enrich_transcript_with_local_ai(
                         "model": settings.local_ai_model,
                         "temperature": 0.1,
                         "max_tokens": 2048,
+                        "response_format": {"type": "json_object"},
                         "messages": [{"role": "user", "content": prompt}],
                     },
                 )
