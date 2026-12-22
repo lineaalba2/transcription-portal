@@ -929,6 +929,15 @@ function renderRecordingScreen(): string {
   const contextLine = [c.title, c.case_number].filter(Boolean).join(' · ');
 
   if (rec.status !== 'ready') {
+    const isCancelled = rec.status === 'failed' && rec.progress_label === 'Avbruten';
+    const heading =
+      rec.status === 'failed' ? (isCancelled ? 'Transkriberingen avbröts' : 'Transkriberingen misslyckades') : 'Transkriberar';
+    const subText =
+      rec.status === 'failed'
+        ? isCancelled
+          ? ''
+          : rec.error_message || 'Ett fel uppstod.'
+        : rec.progress_label || rec.status;
     return `
       <main class="page-body narrow">
         <div class="page-header">
@@ -941,10 +950,14 @@ function renderRecordingScreen(): string {
           </div>
         </div>
         <div class="empty-state">
-          <h2>${rec.status === 'failed' ? 'Transkriberingen misslyckades' : 'Transkriberar'}</h2>
+          <h2>${heading}</h2>
           ${rec.status !== 'failed' ? `<div class="progress-bar"><div class="progress-fyll" style="width:${rec.progress_pct}%"></div></div>` : ''}
-          <p>${esc(rec.status === 'failed' ? rec.error_message || 'Ett fel uppstod.' : rec.progress_label || rec.status)}</p>
-          ${rec.status === 'failed' && canEdit ? `<button type="button" class="btn-primary" id="btn-retry-job">Försök igen</button>` : ''}
+          ${subText ? `<p>${esc(subText)}</p>` : ''}
+          <div style="display:inline-flex;gap:10px;align-items:center;justify-content:center;flex-wrap:wrap">
+            ${rec.status !== 'failed' && canEdit ? `<button type="button" class="btn-outline" id="btn-cancel-job">Avbryt transkribering</button>` : ''}
+            ${rec.status === 'failed' && canEdit ? `<button type="button" class="btn-primary" id="btn-retry-job">Försök igen</button>` : ''}
+            ${rec.status === 'failed' && canEdit ? `<button type="button" class="btn-outline" id="btn-delete-failed-rec">Ta bort</button>` : ''}
+          </div>
         </div>
       </main>`;
   }
@@ -1355,6 +1368,28 @@ async function copyForWord(): Promise<void> {
 }
 
 function bindRecordingEvents(): void {
+  document.getElementById('btn-cancel-job')?.addEventListener('click', async () => {
+    if (!activeRecordingId) return;
+    const btn = document.getElementById('btn-cancel-job') as HTMLButtonElement | null;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Avbryter…';
+    }
+    try {
+      await api.cancelJob(activeRecordingId);
+      await goRecording(activeRecordingId);
+    } catch (err) {
+      notice = { text: err instanceof Error ? err.message : 'Kunde inte avbryta.', kind: 'conflict' };
+      render();
+    }
+  });
+
+  document.getElementById('btn-delete-failed-rec')?.addEventListener('click', async () => {
+    if (!activeRecordingId || !activeCaseId) return;
+    await api.archiveRecording(activeRecordingId);
+    await goCase(activeCaseId);
+  });
+
   document.getElementById('btn-retry-job')?.addEventListener('click', async () => {
     if (!activeRecordingId) return;
     await api.retryJob(activeRecordingId);

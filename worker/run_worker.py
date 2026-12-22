@@ -32,6 +32,10 @@ _WHISPER_CACHE: dict[tuple[str, str, str, int], tuple[Any, str, str]] = {}
 _DIAR_CACHE: dict[str, Any] = {}
 
 
+class _JobCancelled(Exception):
+    """Signal om att användaren avbrutit transkriberingen."""
+
+
 def _clean_text(text: str) -> str:
     return " ".join(_SPECIAL_TOKEN_RE.sub("", text).split()).strip()
 
@@ -258,8 +262,11 @@ def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: d
     state = {"stage": "preparing_audio", "pct": 10, "label": "Konverterar ljud för snabb uppspelning…"}
     state_lock = threading.Lock()
     stop_hb = threading.Event()
+    cancelled = threading.Event()
 
     def report(stage: str, pct: int, label: str) -> None:
+        if cancelled.is_set():
+            raise _JobCancelled()
         with state_lock:
             state["stage"] = stage
             state["pct"] = pct
@@ -269,18 +276,24 @@ def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: d
             json={"worker_id": worker_id, "stage": stage, "progress_pct": pct, "progress_label": label},
             timeout=15.0,
         )
+        if r.status_code == 409:
+            cancelled.set()
+            raise _JobCancelled()
         r.raise_for_status()
 
     def heartbeat_loop() -> None:
-        while not stop_hb.wait(45.0):
+        while not stop_hb.wait(15.0):
             with state_lock:
                 st = dict(state)
             try:
-                client.post(
+                r = client.post(
                     f"/internal/jobs/{job_id}/progress",
                     json={"worker_id": worker_id, "stage": st["stage"], "progress_pct": st["pct"], "progress_label": st["label"]},
                     timeout=15.0,
                 )
+                if r.status_code == 409:
+                    cancelled.set()
+                    return
             except Exception as err:
                 log.warning("Heartbeat misslyckades för jobb %s: %s", job_id, err)
 
@@ -335,16 +348,20 @@ def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: d
             raw_segments: list[dict[str, Any]] = []
             last_ping = time.time()
             for s in segs_iter:
+                if cancelled.is_set():
+                    raise _JobCancelled()
                 words = [
                     {"start": round(float(w.start), 3), "end": round(float(w.end), 3), "word": str(w.word)}
                     for w in (s.words or [])
                 ]
                 raw_segments.append({"start": float(s.start), "end": float(s.end), "text": str(s.text).strip(), "words": words})
-                if time.time() - last_ping >= 10.0:
+                if time.time() - last_ping >= 4.0:
                     pct = min(85, 15 + int(round(min(1.0, float(s.end) / duration_s) * 70)))
                     report("transcribing", pct, f"Transkriberar ({int(s.end)}s / {int(duration_s)}s)…")
                     last_ping = time.time()
 
+            if cancelled.is_set():
+                raise _JobCancelled()
             segments = _split_words_to_segments(raw_segments, duration_ms)
             if not segments:
                 raise RuntimeError("Transkriberingen gav inga talade segment.")
@@ -353,6 +370,8 @@ def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: d
             report("diarizing", 90, "Identifierar talare lokalt…")
             diar_dir = Path(os.environ.get("TP_DIAR_MODEL_DIR", str(Path.home() / ".cache" / "transkriptportal" / "diarisering")))
             speakers = _run_diarization(wav_path, segments, diar_dir)
+            if cancelled.is_set():
+                raise _JobCancelled()
 
             # Lägg till förhörsperson från filnamnet som snabbvalstalare (som i skillen)
             person = str(job.get("person") or "").strip()
@@ -381,6 +400,8 @@ def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: d
             },
             timeout=60.0,
         )
+        if done_resp.status_code == 409:
+            raise _JobCancelled()
         done_resp.raise_for_status()
         log.info("Jobb %s klart: %d segment, %d talare.", job_id, len(segments), len(speakers))
     finally:
@@ -412,6 +433,8 @@ def main() -> int:
                 log.info("Tog jobb %s för inspelning %s (%s)", job["job_id"], job["recording_id"], job["original_filename"])
                 try:
                     _process_job(client, storage_dir, worker_id, job)
+                except _JobCancelled:
+                    log.info("Jobb %s avbröts av användare.", job["job_id"])
                 except Exception as err:
                     log.exception("Jobb %s misslyckades", job["job_id"])
                     try:

@@ -148,6 +148,8 @@ export const api = {
     }),
   retryJob: (recordingId: string) =>
     req<{ job_id: string }>(`/api/recordings/${encodeURIComponent(recordingId)}/retry`, { method: 'POST' }),
+  cancelJob: (recordingId: string) =>
+    req<{ ok: boolean }>(`/api/recordings/${encodeURIComponent(recordingId)}/cancel`, { method: 'POST' }),
 
   async uploadFileChunked(
     caseId: string,

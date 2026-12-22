@@ -213,3 +213,47 @@ def test_realtime_broker_subscribe_publish_and_revoke():
     broker.revoke_user_on_case("case-1", "user-a")
     assert sub.queue.get_nowait() is None
     broker.unsubscribe(sub)
+
+
+def test_cancel_transcription_stops_worker_and_allows_retry(tmp_path: Path):
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        r_login = client.post("/api/auth/dev-login", json={"user_id": "dev-owner"})
+        assert r_login.status_code == 200
+        csrf = r_login.json()["csrf_token"]
+        hdrs = {"X-CSRF-Token": csrf}
+
+        case_id = client.post("/api/cases", json={"title": "Cancel Test"}, headers=hdrs).json()["case"]["id"]
+        wav = _make_valid_wav_bytes(1.0)
+        up = client.post(
+            f"/api/cases/{case_id}/uploads",
+            json={"filename": "avbryt_test.wav", "total_size": len(wav), "chunk_size": 65536},
+            headers=hdrs,
+        ).json()
+        assert client.put(f"/api/uploads/{up['upload_id']}/chunks/0", content=wav, headers=hdrs).status_code == 200
+        comp = client.post(f"/api/uploads/{up['upload_id']}/complete", headers=hdrs).json()
+        rec_id = comp["recording_id"]
+
+        wh = {"Authorization": "Bearer test-worker-012345678901234567890123456789"}
+        claimed = client.post("/internal/jobs/claim", json={"worker_id": "w1"}, headers=wh).json()["job"]
+        assert claimed is not None
+
+        # Användaren avbryter transkriberingen
+        r_cancel = client.post(f"/api/recordings/{rec_id}/cancel", headers=hdrs)
+        assert r_cancel.status_code == 200
+
+        # Workern nekas på progress (409) så den slutar direkt
+        r_prog = client.post(
+            f"/internal/jobs/{claimed['job_id']}/progress",
+            json={"worker_id": "w1", "stage": "transcribing", "progress_pct": 50, "progress_label": "Halvvägs"},
+            headers=wh,
+        )
+        assert r_prog.status_code == 409
+
+        snap = client.get(f"/api/recordings/{rec_id}/snapshot").json()
+        assert snap["recording"]["status"] == "failed"
+        assert snap["recording"]["progress_label"] == "Avbruten"
+
+        # Kan startas om igen
+        r_retry = client.post(f"/api/recordings/{rec_id}/retry", headers=hdrs)
+        assert r_retry.status_code == 200

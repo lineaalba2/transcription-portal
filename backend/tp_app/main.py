@@ -1131,15 +1131,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _require_worker(request)
         now = utcnow_iso()
         with db.transaction(write=True) as cur:
-            job = cur.fetchone("SELECT recording_id FROM transcription_jobs WHERE id = %s", (job_id,))
+            job = cur.fetchone("SELECT recording_id, status, stage FROM transcription_jobs WHERE id = %s", (job_id,))
             if not job:
                 raise HTTPException(status_code=404, detail="Jobbet hittades inte.")
+            if job["stage"] == "cancelled":
+                return {"ok": True, "cancelled": True}
             cur.execute("UPDATE transcription_jobs SET status = 'failed', stage = 'failed', error_message = %s, updated_at = %s WHERE id = %s", (body.error_message[:500], now, job_id))
             cur.execute(
                 "UPDATE recordings SET status = 'failed', error_message = %s, progress_label = 'Misslyckades', updated_at = %s WHERE id = %s",
                 (body.error_message[:500], now, job["recording_id"]),
             )
         broker.publish_recording_event(job["recording_id"], "job_status", {"status": "failed", "error_message": body.error_message[:500]})
+        return {"ok": True}
+
+    @app.post("/api/recordings/{recording_id}/cancel")
+    def api_cancel_job(recording_id: str, request: Request):
+        user, _ = _require_auth(request, require_csrf=True)
+        now = utcnow_iso()
+        with db.transaction(write=True) as cur:
+            rec, _ = check_recording_access(cur, recording_id=recording_id, user=user, min_role="editor")
+            if rec["status"] not in ("uploading", "queued", "preparing_audio", "transcribing", "diarizing"):
+                raise HTTPException(status_code=400, detail="Endast pågående eller köade transkriberingar kan avbrytas.")
+            cur.execute(
+                """
+                UPDATE transcription_jobs
+                SET status = 'failed', stage = 'cancelled', error_message = 'Avbruten av användare',
+                    lease_expires_at = NULL, updated_at = %s
+                WHERE recording_id = %s AND status IN ('queued', 'running')
+                """,
+                (now, recording_id),
+            )
+            cur.execute(
+                """
+                UPDATE recordings
+                SET status = 'failed', progress_pct = 0, progress_label = 'Avbruten',
+                    error_message = 'Transkriberingen avbröts.', updated_at = %s
+                WHERE id = %s
+                """,
+                (now, recording_id),
+            )
+            log_security_event(
+                cur,
+                action="recording_cancelled",
+                actor_id=user["id"],
+                actor_name=user["display_name"],
+                case_id=rec["case_id"],
+                recording_id=recording_id,
+            )
+        broker.publish_recording_event(
+            recording_id,
+            "job_status",
+            {"status": "failed", "progress_pct": 0, "progress_label": "Avbruten", "error_message": "Transkriberingen avbröts."},
+        )
         return {"ok": True}
 
     @app.post("/api/recordings/{recording_id}/retry")
