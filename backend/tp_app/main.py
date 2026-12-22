@@ -1099,9 +1099,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (body.playback_relpath, body.duration_ms, body.model, body.engine, json.dumps(qc, ensure_ascii=False), now, rec_id),
             )
 
-        # Identifiera säkra talarnamn lokalt mot Foyens egen vLLM innan status sätts till ready (~2–4 s, icke-fatalt)
+        # Identifiera säkra talarnamn lokalt (0-ms förhörsheuristik + Foyens lokala vLLM, icke-fatalt)
         identified_count = 0
-        if cfg.local_ai_base_url and cfg.local_ai_token and inserted_speakers and inserted_segs:
+        if inserted_speakers and inserted_segs:
             broker.publish_recording_event(rec_id, "job_status", {"status": "diarizing", "progress_pct": 95, "progress_label": "Identifierar talarnamn lokalt…"})
             identified = await identify_speakers_with_local_ai(
                 cfg,

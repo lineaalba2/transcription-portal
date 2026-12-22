@@ -175,10 +175,10 @@ def test_chunked_upload_worker_pipeline_qc_search_and_exports(tmp_path: Path):
             assert 'w:w="11906" w:h="16838"' in xml_txt
             assert sha64 in xml_txt
             assert "Förhörsperson: Anna Test (Vittne)" in xml_txt
-            assert "Talare 1 (Vittne)" in xml_txt
+            assert "Anna Test (Vittne)" in xml_txt
             assert "fördelningsbrunn" in xml_txt
 
-        assert "Talare 1 (Vittne)" in client.get(f"/api/recordings/{rec_id}/export/txt").text
+        assert "Anna Test (Vittne)" in client.get(f"/api/recordings/{rec_id}/export/txt").text
         assert "[00:00:00]" in client.get(f"/api/recordings/{rec_id}/export/txt10s").text
         assert "00:00:00,000 --> 00:00:05,000" in client.get(f"/api/recordings/{rec_id}/export/srt").text
         js = client.get(f"/api/recordings/{rec_id}/export/json").json()
@@ -356,3 +356,44 @@ def test_local_ai_speaker_identification_filters_low_confidence_and_duplicates(t
     assert res[0]["name"] == "Ordförande"
     assert res[1]["name"] == "Advokat Jean-Louis"
     assert res[2]["name"] == "Anna Test"
+
+
+def test_heuristic_speaker_identification_works_even_without_llm():
+    from tp_app.ai_enrich import identify_speakers_heuristically
+
+    # Fall 1: Daniel Carman-mönster (ombud tilltalar förhörspersonen vid namn, inget ordförande-intro)
+    spks1 = [
+        {"id": "a", "name": "Talare 1", "role": ""},
+        {"id": "b", "name": "Talare 2", "role": ""},
+        {"id": "c", "name": "Talare 3", "role": ""},
+    ]
+    segs1 = [
+        {"id": "1", "start_ms": 4000, "end_ms": 6000, "speaker_id": "a", "text": "Ja,"},
+        {"id": "2", "start_ms": 8000, "end_ms": 18000, "speaker_id": "b", "text": "Daniel. Nu är det dags för partsförhöret här. Vad är det för verksamhet?"},
+        {"id": "3", "start_ms": 19000, "end_ms": 60000, "speaker_id": "c", "text": "Det kom egentligen till för att vi planerade att bygga en fastighet."},
+        {"id": "4", "start_ms": 61000, "end_ms": 72000, "speaker_id": "b", "text": "Vad var då syftet med byggnaden?"},
+        {"id": "5", "start_ms": 73000, "end_ms": 140000, "speaker_id": "c", "text": "Vi har legat på samma adress länge."},
+    ]
+    r1 = identify_speakers_heuristically(person="Daniel Carman", role="Ställföreträdare", speakers=spks1, segments=segs1)
+    by_id1 = {x["id"]: x for x in r1}
+    assert by_id1["c"]["name"] == "Daniel Carman"
+    assert by_id1["c"]["role"] == "Ställföreträdare"
+    assert by_id1["b"]["name"] == "Ombud"
+    assert "a" not in by_id1
+
+    # Fall 2: Alexander Juhlin-mönster (ordförande lämnar ordet till namngivet ombud)
+    spks2 = [
+        {"id": "x1", "name": "Talare 1", "role": ""},
+        {"id": "x2", "name": "Talare 2", "role": ""},
+        {"id": "x3", "name": "Talare 3", "role": ""},
+    ]
+    segs2 = [
+        {"id": "1", "start_ms": 1000, "end_ms": 5000, "speaker_id": "x1", "text": "Vi sätter igång en inspelning av förhöret. Lämnar ordet till advokat Jean-Louis."},
+        {"id": "2", "start_ms": 6000, "end_ms": 16000, "speaker_id": "x2", "text": "Varsågod. Kan du berätta lite kort om din bakgrund?"},
+        {"id": "3", "start_ms": 17000, "end_ms": 95000, "speaker_id": "x3", "text": "Vi har funnits sedan 2010 och jobbar med industriella fastigheter."},
+    ]
+    r2 = identify_speakers_heuristically(person="Alexander Juhlin", role="Ställföreträdare", speakers=spks2, segments=segs2)
+    by_id2 = {x["id"]: x for x in r2}
+    assert by_id2["x1"]["name"] == "Ordförande"
+    assert by_id2["x2"]["name"] == "Advokat Jean-Louis"
+    assert by_id2["x3"]["name"] == "Alexander Juhlin"
