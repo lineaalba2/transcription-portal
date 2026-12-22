@@ -147,14 +147,18 @@ async def identify_speakers_with_local_ai(
                 json={
                     "model": settings.local_ai_model,
                     "temperature": 0.0,
-                    "max_tokens": 600,
+                    "max_tokens": 2048,
                     "messages": [{"role": "user", "content": prompt}],
                 },
             )
         if r.status_code != 200:
             log.warning("Lokal talaridentifiering gav HTTP %s", r.status_code)
             return []
-        content = r.json()["choices"][0]["message"]["content"]
+        msg = (r.json().get("choices") or [{}])[0].get("message") or {}
+        content = str(msg.get("content") or "")
+        if not content.strip():
+            log.warning("Lokal talaridentifiering gav tomt content-svar.")
+            return []
         parsed = _extract_json(content)
     except Exception as err:
         log.warning("Lokal talaridentifiering misslyckades (behåller Talare 1, 2…): %s", err)
@@ -237,13 +241,16 @@ async def enrich_transcript_with_local_ai(
                     json={
                         "model": settings.local_ai_model,
                         "temperature": 0.1,
-                        "max_tokens": 480,
+                        "max_tokens": 2048,
                         "messages": [{"role": "user", "content": prompt}],
                     },
                 )
                 if r.status_code != 200:
                     continue
-                content = r.json()["choices"][0]["message"]["content"]
+                msg = (r.json().get("choices") or [{}])[0].get("message") or {}
+                content = str(msg.get("content") or "")
+                if not content.strip():
+                    continue
                 parsed = _extract_json(content)
                 for sg in parsed.get("suggestions") or []:
                     f_txt = str(sg.get("find") or "").strip()
