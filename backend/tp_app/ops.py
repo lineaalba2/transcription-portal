@@ -168,7 +168,7 @@ def fetch_recording_snapshot(cur: CursorWrapper, recording_id: str) -> dict[str,
     if not rec:
         raise HTTPException(status_code=404, detail="Inspelningen hittades inte.")
     speakers = cur.fetchall(
-        "SELECT * FROM speakers WHERE recording_id = %s AND deleted_at IS NULL ORDER BY color_idx, id",
+        "SELECT * FROM speakers WHERE recording_id = %s AND deleted_at IS NULL ORDER BY id ASC",
         (recording_id,),
     )
     segments = cur.fetchall(

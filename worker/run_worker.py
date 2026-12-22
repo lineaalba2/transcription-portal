@@ -176,7 +176,8 @@ def _get_diarizer(diar_dir: Path) -> Any | None:
         return _DIAR_CACHE[cache_key]
     import sherpa_onnx
 
-    onnx_threads = max(1, min(4, os.cpu_count() or 2))
+    onnx_threads = max(1, min(8, os.cpu_count() or 4))
+    diar_threshold = float(os.environ.get("TP_DIAR_THRESHOLD", "0.75"))
     cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
         segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
             pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(seg_model)),
@@ -186,8 +187,8 @@ def _get_diarizer(diar_dir: Path) -> Any | None:
             model=str(emb_model),
             num_threads=onnx_threads,
         ),
-        clustering=sherpa_onnx.FastClusteringConfig(num_clusters=-1, threshold=0.5),
-        min_duration_on=0.3,
+        clustering=sherpa_onnx.FastClusteringConfig(num_clusters=-1, threshold=diar_threshold),
+        min_duration_on=0.5,
         min_duration_off=0.5,
     )
     if not cfg.validate():
@@ -372,18 +373,6 @@ def _process_job(client: httpx.Client, storage_dir: Path, worker_id: str, job: d
             speakers = _run_diarization(wav_path, segments, diar_dir)
             if cancelled.is_set():
                 raise _JobCancelled()
-
-            # Lägg till förhörsperson från filnamnet som snabbvalstalare (som i skillen)
-            person = str(job.get("person") or "").strip()
-            role = str(job.get("role") or "").strip()
-            if person and not any(sp["name"].lower() == person.lower() for sp in speakers):
-                speakers.append({
-                    "id": f"file-person",
-                    "name": person,
-                    "role": role,
-                    "color_idx": len(speakers) % 8,
-                    "source": "filename",
-                })
 
         # Skicka färdigt resultat till API (temp WAV raderas automatiskt av TemporaryDirectory)
         rel_playback = str(playback_path.relative_to(storage_dir))
