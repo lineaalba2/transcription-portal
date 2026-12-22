@@ -19,7 +19,10 @@ from .config import Settings
 
 log = logging.getLogger(__name__)
 _JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
-_GENERIC_SPEAKER_RE = re.compile(r"^(?:talare\s*\d+|speaker\s*\d+|okänd|unknown|röst\s*\d+)$", re.IGNORECASE)
+_GENERIC_SPEAKER_RE = re.compile(
+    r"^(?:talare\s*\d+|speaker\s*\d+|okänd.*|unknown.*|röst\s*\d+)$",
+    re.IGNORECASE,
+)
 
 
 def _extract_json(raw: str) -> dict[str, Any]:
@@ -45,15 +48,15 @@ def _build_speaker_identification_excerpt(
     speakers: list[dict[str, Any]],
     segments: list[dict[str, Any]],
     *,
-    max_chars: int = 16_000,
+    max_chars: int = 9_000,
 ) -> str:
     spk_name = {str(sp["id"]): str(sp["name"]) for sp in speakers}
     total = len(segments)
-    chosen_indices: set[int] = set(range(min(45, total)))
-    if total > 45:
-        chosen_indices.update(range(max(45, total - 15), total))
+    chosen_indices: set[int] = set(range(min(30, total)))
+    if total > 30:
+        chosen_indices.update(range(max(30, total - 10), total))
 
-    # Se till att även talare som bara pratar mitt i inspelningen får minst 5 repliker med i utdraget
+    # Se till att även talare som bara pratar mitt i inspelningen får minst 3 repliker med i utdraget
     counts_in_chosen: dict[str, int] = {}
     for idx in chosen_indices:
         sid = str(segments[idx].get("speaker_id") or "")
@@ -62,7 +65,7 @@ def _build_speaker_identification_excerpt(
 
     for idx, seg in enumerate(segments):
         sid = str(seg.get("speaker_id") or "")
-        if sid and counts_in_chosen.get(sid, 0) < 5:
+        if sid and counts_in_chosen.get(sid, 0) < 3:
             chosen_indices.add(idx)
             counts_in_chosen[sid] = counts_in_chosen.get(sid, 0) + 1
 
@@ -130,7 +133,7 @@ async def identify_speakers_with_local_ai(
         "2. Den som leder förhöret (öppnar inspelningen, påminner om sanningsförsäkran, lämnar ordet, avslutar) ska heta Ordförande (eller sitt riktiga namn med role=Ordförande om namnet sägs tydligt).\n"
         "3. När ordföranden lämnar ordet till ett namngivet ombud (t.ex. Lämnar ordet till advokat Jean-Louis) och nästa talare direkt ställer frågor, namnge den talaren med det namnet (t.ex. Advokat Jean-Louis). Gissa INTE vilken sida ombudet företräder om det inte sägs rakt ut.\n"
         "4. Den som besvarar förhörsfrågorna om sin roll/sitt bolag/sina iakttagelser och motsvarar förhörspersonen i filnamnet ska få förhörspersonens namn (och roll från filnamnet, t.ex. Ställföreträdare eller Vittne).\n"
-        "5. Gissa ALDRIG. Om en talare inte går att identifiera säkert, utelämna den eller sätt confidence=\"low\".\n"
+        "5. Gissa ALDRIG och skriv ALDRIG ordet Okänd i name. Om du känner igen en tydlig roll (t.ex. Ordförande eller Ombud) men inget namn sägs, skriv bara rollen (t.ex. Ombud), annars utelämna talaren så den behåller Talare X.\n"
         "6. Sätt aldrig samma namn på två olika speaker-id:n.\n\n"
         + "\n".join(meta_parts)
         + f"\n\nTalare att bedöma:\n{spk_summary}\n\nUtdrag ur utskriften:\n{excerpt}"
@@ -140,14 +143,14 @@ async def identify_speakers_with_local_ai(
     endpoint = f"{settings.local_ai_base_url}/chat/completions"
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             r = await client.post(
                 endpoint,
                 headers=headers,
                 json={
                     "model": settings.local_ai_model,
                     "temperature": 0.0,
-                    "max_tokens": 2048,
+                    "max_tokens": 6144,
                     "response_format": {"type": "json_object"},
                     "messages": [{"role": "user", "content": prompt}],
                 },
@@ -202,14 +205,14 @@ async def enrich_transcript_with_local_ai(
 
     seg_text_by_id = {str(s["id"]): str(s["text"]) for s in segments}
 
-    # Dela upp i <15 KB-fönster så varje anrop går snabbt mot lokal AI-gateway
+    # Dela upp i <8 KB-fönster så reasoning-modellen alltid hinner färdigt inom max_tokens
     windows: list[list[dict[str, Any]]] = []
     cur: list[dict[str, Any]] = []
     cur_bytes = 0
     for s in segments:
         line = f"[{s['id']}] {s['text']}\n"
         b = len(line.encode("utf-8"))
-        if cur and cur_bytes + b > 15_000:
+        if cur and cur_bytes + b > 8_000:
             windows.append(cur)
             cur = []
             cur_bytes = 0
@@ -224,7 +227,7 @@ async def enrich_transcript_with_local_ai(
     suggestions: list[dict[str, Any]] = []
     seen_sugs: set[tuple[str | None, str, str]] = set()
 
-    async with httpx.AsyncClient(timeout=45.0) as client:
+    async with httpx.AsyncClient(timeout=60.0) as client:
         for w in windows:
             block = "\n".join(f"[{s['id']}] {s['text']}" for s in w)
             prompt = (
@@ -242,7 +245,7 @@ async def enrich_transcript_with_local_ai(
                     json={
                         "model": settings.local_ai_model,
                         "temperature": 0.1,
-                        "max_tokens": 2048,
+                        "max_tokens": 6144,
                         "response_format": {"type": "json_object"},
                         "messages": [{"role": "user", "content": prompt}],
                     },

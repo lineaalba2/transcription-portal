@@ -175,6 +175,12 @@ def fetch_recording_snapshot(cur: CursorWrapper, recording_id: str) -> dict[str,
         'SELECT * FROM segments WHERE recording_id = %s AND deleted_at IS NULL ORDER BY order_key COLLATE "C" ASC',
         (recording_id,),
     )
+    first_seen: dict[str, int] = {}
+    for idx, seg in enumerate(segments):
+        sid = seg.get("speaker_id")
+        if sid and sid not in first_seen:
+            first_seen[str(sid)] = idx
+    speakers.sort(key=lambda sp: (first_seen.get(str(sp["id"]), 10**9), str(sp["name"])))
     suggestions = cur.fetchall(
         "SELECT * FROM suggestions WHERE recording_id = %s ORDER BY id ASC",
         (recording_id,),
