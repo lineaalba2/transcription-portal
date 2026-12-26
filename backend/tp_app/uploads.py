@@ -72,6 +72,9 @@ def parse_court_filename(filename: str) -> dict[str, Any]:
     }
 
 
+UNSAFE_FFPROBE_DEMUXERS = frozenset({"hls", "applehttp", "concat", "sdp", "rtsp", "rtp", "dash"})
+
+
 def probe_audio_media(media_path: Path) -> tuple[bool, int]:
     """Verifiera att filen innehåller ett giltigt ljudspår och returnera (ok, duration_ms)."""
     ffprobe = shutil.which("ffprobe")
@@ -80,9 +83,9 @@ def probe_audio_media(media_path: Path) -> tuple[bool, int]:
     try:
         res = subprocess.run(
             [
-                ffprobe, "-v", "error", "-select_streams", "a:0",
-                "-show_entries", "stream=codec_type:format=duration",
-                "-of", "json", str(media_path),
+                ffprobe, "-protocol_whitelist", "file,pipe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type:format=duration,format_name",
+                "-of", "json", str(media_path.resolve()),
             ],
             capture_output=True,
             text=True,
@@ -90,6 +93,13 @@ def probe_audio_media(media_path: Path) -> tuple[bool, int]:
             check=True,
         )
         info = json.loads(res.stdout or "{}")
+        fmt_names = {
+            part.strip().lower()
+            for part in str((info.get("format") or {}).get("format_name") or "").split(",")
+            if part.strip()
+        }
+        if fmt_names & UNSAFE_FFPROBE_DEMUXERS:
+            return False, 0
         streams = info.get("streams") or []
         if not streams:
             return False, 0

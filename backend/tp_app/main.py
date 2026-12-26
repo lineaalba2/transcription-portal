@@ -40,6 +40,7 @@ from .auth import (
 )
 from .config import Settings, load_settings
 from .db import Database, new_uuid7, utcnow_iso
+from .direct_jobs import purge_expired_direct_jobs, register_direct_job_routes
 from .exports import build_10s_txt, build_docx_bytes, build_paragraph_txt, build_schema_v2_json, build_srt
 from .fractional import initial_keys
 from .ops import acquire_or_renew_lease, apply_operation, fetch_recording_snapshot
@@ -146,7 +147,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cfg.seed_demo_on_startup:
             seed_demo_data(db, cfg)
         broker.attach_loop(asyncio.get_running_loop())
-        yield
+        purge_expired_direct_jobs(db, cfg)
+
+        async def _direct_ttl_sweeper() -> None:
+            while True:
+                await asyncio.sleep(60.0)
+                try:
+                    await asyncio.to_thread(purge_expired_direct_jobs, db, cfg)
+                except Exception:
+                    pass
+
+        sweeper = asyncio.create_task(_direct_ttl_sweeper())
+        try:
+            yield
+        finally:
+            sweeper.cancel()
+            try:
+                await sweeper
+            except asyncio.CancelledError:
+                pass
 
     app = FastAPI(title="Foyen Transkriptportal", version="0.1.0", lifespan=lifespan)
     app.state.settings = cfg
@@ -1253,6 +1272,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cur.execute("INSERT INTO transcription_jobs (id, recording_id, stage, status) VALUES (%s, %s, 'queued', 'queued')", (jid, recording_id))
             cur.execute("UPDATE recordings SET status = 'queued', progress_pct = 0, progress_label = 'I kö igen…', error_message = '', updated_at = %s WHERE id = %s", (now, recording_id))
         return {"job_id": jid}
+
+    # ---------------- Direkttranskribering (Foyflow Desktop, zero-retention) ----------------
+    register_direct_job_routes(app, db, cfg, require_worker=_require_worker)
 
     # ---------------- Statisk SPA-leverans ----------------
     if STATIC_DIR.is_dir():

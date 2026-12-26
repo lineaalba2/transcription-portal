@@ -227,6 +227,59 @@ CREATE TABLE IF NOT EXISTS transcription_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON transcription_jobs(status, lease_expires_at);
 
+-- Isolerade zero-retention direktjobb (Foyflow Desktop -> GPU-worker på rigg)
+-- Rör aldrig portalens cases/recordings och lagrar aldrig transkripttext i Postgres.
+CREATE TABLE IF NOT EXISTS direct_jobs (
+    id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL CHECK (mode IN ('single', 'dual_track')),
+    language TEXT NOT NULL DEFAULT 'sv',
+    diarize BOOLEAN NOT NULL DEFAULT TRUE,
+    initial_prompt TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'uploading'
+        CHECK (status IN ('uploading', 'assembling', 'queued', 'preparing_audio', 'transcribing', 'diarizing', 'completed', 'failed', 'cancelled')),
+    stage TEXT NOT NULL DEFAULT 'uploading',
+    progress_pct INTEGER NOT NULL DEFAULT 0,
+    progress_label TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    worker_id TEXT,
+    lease_expires_at TIMESTAMPTZ,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    detected_language TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    engine TEXT NOT NULL DEFAULT '',
+    result_relpath TEXT NOT NULL DEFAULT '',
+    result_sha256 TEXT NOT NULL DEFAULT '',
+    fetched_at TIMESTAMPTZ,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_direct_jobs_claim ON direct_jobs(status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_direct_jobs_owner ON direct_jobs(owner_user_id, status);
+CREATE INDEX IF NOT EXISTS idx_direct_jobs_expires ON direct_jobs(expires_at);
+
+CREATE TABLE IF NOT EXISTS direct_job_tracks (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES direct_jobs(id) ON DELETE CASCADE,
+    track_role TEXT NOT NULL CHECK (track_role IN ('mono', 'microphone', 'system')),
+    speaker_label TEXT NOT NULL DEFAULT '',
+    offset_ms INTEGER NOT NULL DEFAULT 0,
+    ext TEXT NOT NULL,
+    total_size BIGINT NOT NULL,
+    chunk_size INTEGER NOT NULL,
+    expected_sha256 TEXT NOT NULL DEFAULT '',
+    received_chunks TEXT NOT NULL DEFAULT '[]',
+    assembled_relpath TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'uploading' CHECK (status IN ('uploading', 'ready')),
+    UNIQUE (job_id, track_role)
+);
+CREATE INDEX IF NOT EXISTS idx_direct_tracks_job ON direct_job_tracks(job_id);
+
 -- Immutability triggers på append-only loggtabeller (SEC-D019)
 CREATE OR REPLACE FUNCTION tp_forbid_audit_mutation() RETURNS TRIGGER AS $$
 BEGIN

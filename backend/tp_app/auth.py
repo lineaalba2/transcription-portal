@@ -431,7 +431,7 @@ def verify_foynet_oauth_jwt(token: str, secret: str, *, now_ts: float | None = N
     except Exception:
         raise HTTPException(status_code=401, detail="Kunde inte tolka inloggningstoken från Foynet.")
 
-    if header.get("alg") != "HS256":
+    if not isinstance(header, dict) or not isinstance(payload, dict) or header.get("alg") != "HS256":
         raise HTTPException(status_code=401, detail="Endast HS256 stöds för Foynet-inloggning.")
 
     signing_input = f"{parts[0]}.{parts[1]}".encode("utf-8")
@@ -439,17 +439,148 @@ def verify_foynet_oauth_jwt(token: str, secret: str, *, now_ts: float | None = N
     if not hmac.compare_digest(parts[2], expected_sig):
         raise HTTPException(status_code=401, detail="Ogiltig kryptografisk signatur på inloggningstoken.")
 
+    # Block cross-purpose token confusion: reject direct transcription (tp_direct),
+    # MFA challenge (scope), MCP OAuth (type), and single-user (p) JWTs.
+    if (
+        "purpose" in payload
+        or "aud" in payload
+        or "scope" in payload
+        or "type" in payload
+        or "p" in payload
+    ):
+        raise HTTPException(status_code=401, detail="Fel tokentyp för Foynet-inloggning.")
+
     now = time.time() if now_ts is None else now_ts
     exp = payload.get("exp")
-    if not isinstance(exp, (int, float)) or float(exp) <= now:
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or float(exp) <= now:
         raise HTTPException(status_code=401, detail="Inloggningstoken har gått ut.")
     iat = payload.get("iat")
-    if not isinstance(iat, (int, float)) or float(iat) > now + 60 or (now - float(iat)) > 300:
+    if isinstance(iat, bool) or not isinstance(iat, (int, float)) or float(iat) > now + 60 or (now - float(iat)) > 300:
         raise HTTPException(status_code=401, detail="Inloggningstoken är inte färsk. Försök logga in igen.")
     uid = payload.get("id")
     if isinstance(uid, bool) or not isinstance(uid, int) or uid < 1:
         raise HTTPException(status_code=401, detail="Ogiltigt användar-ID i inloggningstoken.")
     return payload
+
+
+_JWT_SECRET_CACHE: dict[str, tuple[int, str]] = {}
+
+
+def _read_foynet_jwt_secret(settings: Settings) -> str:
+    if not settings.foynet_jwt_secret_file:
+        raise HTTPException(status_code=503, detail="Signeringsnyckel för Foynet direkttranskribering saknas.")
+    p = Path(settings.foynet_jwt_secret_file)
+    if not p.is_file():
+        raise HTTPException(status_code=503, detail="Signeringsnyckel för Foynet direkttranskribering saknas.")
+    mtime_ns = p.stat().st_mtime_ns
+    key = str(p)
+    cached = _JWT_SECRET_CACHE.get(key)
+    if cached and cached[0] == mtime_ns:
+        return cached[1]
+    secret = p.read_text(encoding="utf-8").strip()
+    if not secret:
+        raise HTTPException(status_code=503, detail="Tom signeringsnyckel för Foynet direkttranskribering.")
+    _JWT_SECRET_CACHE[key] = (mtime_ns, secret)
+    return secret
+
+
+def verify_foynet_direct_jwt(token: str, secret: str, *, now_ts: float | None = None) -> dict[str, Any]:
+    """Strict verification for purpose-scoped Foynet direct transcription tokens (blocks MFA/MCP token confusion)."""
+    parts = str(token or "").split(".")
+    if len(parts) != 3:
+        raise HTTPException(status_code=401, detail="Ogiltig bearer-token.")
+    try:
+        header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+        payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=401, detail="Kunde inte tolka bearer-token.")
+
+    if not isinstance(header, dict) or not isinstance(payload, dict) or header.get("alg") != "HS256":
+        raise HTTPException(status_code=401, detail="Endast HS256-tokens stöds.")
+
+    signing_input = f"{parts[0]}.{parts[1]}".encode("utf-8")
+    expected_sig = _b64url_encode(hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest())
+    if not hmac.compare_digest(parts[2], expected_sig):
+        raise HTTPException(status_code=401, detail="Ogiltig signatur på bearer-token.")
+
+    # Reject other token types signed with the same Foynet JWT_SECRET (MFA challenges, MCP OAuth, single-user)
+    if "scope" in payload or "type" in payload or "p" in payload:
+        raise HTTPException(status_code=401, detail="Fel tokentyp för direkttranskribering.")
+    if payload.get("purpose") != "tp_direct" or payload.get("aud") != "tp-direct":
+        raise HTTPException(status_code=401, detail="Token saknar behörighet för direkttranskribering (tp_direct).")
+
+    now = time.time() if now_ts is None else now_ts
+    exp = payload.get("exp")
+    iat = payload.get("iat")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or float(exp) <= now:
+        raise HTTPException(status_code=401, detail="Bearer-token har gått ut.")
+    if isinstance(iat, bool) or not isinstance(iat, (int, float)) or float(iat) > now + 60:
+        raise HTTPException(status_code=401, detail="Ogiltig utfärdandetid i bearer-token.")
+    if float(exp) - float(iat) > 1800:
+        raise HTTPException(status_code=401, detail="Bearer-token har för lång livslängd (max 30 min).")
+    nbf = payload.get("nbf")
+    if nbf is not None:
+        if isinstance(nbf, bool) or not isinstance(nbf, (int, float)) or float(nbf) - 30 > now:
+            raise HTTPException(status_code=401, detail="Bearer-token är ännu inte giltig.")
+
+    jti = payload.get("jti")
+    if not isinstance(jti, str) or len(jti.strip()) < 8:
+        raise HTTPException(status_code=401, detail="Saknar giltigt jti i bearer-token.")
+
+    uid = payload.get("id")
+    if isinstance(uid, bool) or not isinstance(uid, int) or uid < 1:
+        raise HTTPException(status_code=401, detail="Ogiltigt användar-ID i bearer-token.")
+    return payload
+
+
+def authenticate_direct_bearer(request: Request, db: Database, settings: Settings) -> dict[str, Any]:
+    """Bearer-only auth for /api/direct/* (never accepts cookies; enforces active internal @foyen.se)."""
+    auth_hdr = (request.headers.get("authorization") or "").strip()
+    if not auth_hdr.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Kräver Authorization: Bearer-token.")
+    token = auth_hdr[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Tom bearer-token.")
+
+    # Local development shortcut ONLY when dev_auth is explicitly enabled and not in production
+    if settings.dev_auth and settings.env != "production" and token.startswith("dev:"):
+        dev_uid = token[4:].strip()
+        with db.transaction(write=False) as cur:
+            user = cur.fetchone("SELECT * FROM users WHERE id = %s", (dev_uid,))
+        if not user or bool(user["suspended"]):
+            raise HTTPException(status_code=403, detail="Ogiltigt dev-konto.")
+        return {
+            "id": user["id"],
+            "email": user["email"],
+            "display_name": user["display_name"],
+            "role": user["role"],
+        }
+
+    secret = _read_foynet_jwt_secret(settings)
+    payload = verify_foynet_direct_jwt(token, secret)
+
+    if settings.foynet_directory_file:
+        sync_foynet_directory(db, settings)
+    elif settings.env == "production":
+        raise HTTPException(status_code=503, detail="Foynet-användarkatalog är inte konfigurerad.")
+
+    user_id = f"foynet:{int(payload['id'])}"
+    with db.transaction(write=False) as cur:
+        user = cur.fetchone("SELECT * FROM users WHERE id = %s", (user_id,))
+    if not user or bool(user["suspended"]) or user["role"] not in ("staff", "admin"):
+        raise HTTPException(status_code=403, detail="Kontot saknar behörighet för direkttranskribering.")
+    email = str(user["email"] or "").strip().lower()
+    if not _is_allowed_email(email, settings.allowed_email_domains):
+        raise HTTPException(status_code=403, detail="Endast aktiva Foyen-konton har åtkomst.")
+    tok_username = payload.get("username")
+    if tok_username is not None and str(tok_username).strip().lower() != email:
+        raise HTTPException(status_code=401, detail="Användarnamnet i token matchar inte kontot.")
+    return {
+        "id": user["id"],
+        "email": email,
+        "display_name": user["display_name"],
+        "role": user["role"],
+    }
 
 
 def sync_foynet_directory(db: Database, settings: Settings, *, force: bool = False) -> int:
